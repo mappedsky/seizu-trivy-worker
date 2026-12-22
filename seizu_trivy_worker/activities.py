@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import pathlib
+import secrets
 import tempfile
 from collections.abc import AsyncIterator
 from typing import Any
@@ -35,6 +36,7 @@ from seizu_trivy_worker import process
 from seizu_trivy_worker.images import ImageReference, ImageRefusedError, is_digest, parse_image
 from seizu_trivy_worker.reports import ReportNotSavedError, ReportStore, report_name
 from seizu_trivy_worker.settings import Settings, size_bytes
+from seizu_trivy_worker.sizes import CheckedSizes
 
 logger = logging.getLogger(__name__)
 
@@ -88,12 +90,19 @@ _HEARTBEAT_INTERVAL_SECONDS = 30.0
 _TIMEOUT_GRACE_SECONDS = 15
 _MAX_TIMEOUT_SECONDS = 24 * 60 * 60
 _FAILURE_EXCERPT_MAX_CHARS = 2048
-# No image has this platform. Trivy ignores it for the image of one platform, and fails
-# on a multi-platform index, which it would otherwise scan one platform of and report
-# under the index's digest. Cartography matches findings to the image of one platform.
-_NO_PLATFORM = "none/none"
-_INDEX_ERROR = f"no child with platform {_NO_PLATFORM}"
+_INDEX_ERROR = "no child with platform "
 _SIZE_ERROR = "exceeds maximum allowed size"
+
+
+def _no_platform() -> str:
+    """A platform that no index has.
+
+    Trivy ignores it for the image of one platform, and fails on a multi-platform index,
+    which it would otherwise scan one platform of and report under the index's digest.
+    Cartography matches findings to the image of one platform. An index names its own
+    platforms, so this must be impossible to guess: never a constant.
+    """
+    return f"{secrets.token_hex(16)}/none"
 
 
 def _failure_excerpt(output: str) -> str:
@@ -163,8 +172,12 @@ class TrivyActivities:
     def __init__(self, settings: Settings, store: ReportStore) -> None:
         self._settings = settings
         self._store = store
+        self._max_image_bytes = size_bytes(settings.max_image_size)
+        self._checked_sizes = CheckedSizes(settings.cache_dir)
 
-    def _argv(self, image: ImageReference, output: pathlib.Path, timeout_seconds: int) -> list[str]:
+    def _argv(
+        self, image: ImageReference, output: pathlib.Path, timeout_seconds: int, *, check_size: bool
+    ) -> list[str]:
         argv = [
             self._settings.trivy_bin,
             "image",
@@ -173,8 +186,7 @@ class TrivyActivities:
             f"--cache-dir={self._settings.cache_dir}",
             # Straight from the registry, without a container runtime.
             "--image-src=remote",
-            f"--platform={_NO_PLATFORM}",
-            f"--max-image-size={self._settings.max_image_size}",
+            f"--platform={_no_platform()}",
             "--scanners=vuln",
             "--list-all-pkgs",
             "--offline-scan",
@@ -185,6 +197,8 @@ class TrivyActivities:
             "--disable-telemetry",
             "--skip-version-check",
         ]
+        if check_size:
+            argv.append(f"--max-image-size={self._settings.max_image_size}")
         if self._settings.db_repository:
             argv.append(f"--db-repository={self._settings.db_repository}")
         if self._settings.java_db_repository:
@@ -215,8 +229,11 @@ class TrivyActivities:
         temporary.mkdir()
         output = work / "report.json"
         env = {name: value for name in _PASSED_ENV if (value := os.environ.get(name))}
+        # Only a digest always names the same image. A tag can move to a larger one.
+        pinned = is_digest(image.version)
+        check_size = not (pinned and self._checked_sizes.within(image.version, self._max_image_bytes))
         outcome = await process.run(
-            self._argv(image, output, timeout_seconds),
+            self._argv(image, output, timeout_seconds, check_size=check_size),
             env={**env, "TMPDIR": str(temporary)},
             cwd=str(temporary),
             timeout_seconds=timeout_seconds + _TIMEOUT_GRACE_SECONDS,
@@ -230,8 +247,10 @@ class TrivyActivities:
             raise _failure(outcome.exit_code, outcome.output_tail)
         digest, vulnerabilities = await asyncio.to_thread(_read_report, output, self._settings.max_report_size)
         # The report replaces every other one for its digest, so it must be for this image.
-        if is_digest(image.version) and digest != image.version:
+        if pinned and digest != image.version:
             raise ApplicationError("Trivy's report is for another digest than the image's", type=SCAN_FAILED)
+        if pinned and check_size:
+            self._checked_sizes.add(digest, self._max_image_bytes)
         name = report_name(digest)
         try:
             await asyncio.to_thread(self._store.save, name, output)

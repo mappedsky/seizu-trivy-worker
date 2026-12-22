@@ -33,7 +33,7 @@ class Harness:
             allowed_registries=AllowedRegistries.parse("ghcr.io/acme"),
             results_location=str(self.reports),
             trivy_bin=str(stub),
-            **settings,
+            **{"cache_dir": str(self.root / "cache"), **settings},
         )
         activities = TrivyActivities(config, DirectoryStore(str(self.reports)))
         return await ActivityEnvironment().run(
@@ -92,7 +92,7 @@ async def test_a_report_for_another_digest_is_not_saved(harness):
 @pytest.mark.parametrize(
     ("message", "reason"),
     [
-        ("remote error: no child with platform none/none in index ghcr.io/acme/app:v1", "multi-platform"),
+        ("remote error: no child with platform 0123/none in index ghcr.io/acme/app:v1", "multi-platform"),
         ("compressed image size 3.42GB exceeds maximum allowed size 2GB", "3.42GB.*TRIVY_MAX_IMAGE_SIZE"),
     ],
 )
@@ -111,17 +111,56 @@ async def test_a_report_over_the_limit_is_refused_unread(harness):
 
 async def test_the_command_is_built_here(harness):
     log = harness.root / "argv"
-    await harness.scan(
-        f'printf "%s\\n" "$@" >{log}; {_write(_report())}', db_repository="mirror.example.com/db", cache_dir="/c"
-    )
+    await harness.scan(f'printf "%s\\n" "$@" >{log}; {_write(_report())}', db_repository="mirror.example.com/db")
     argv = log.read_text().splitlines()
     assert argv[0] == "image"
     assert argv[-2:] == ["--", IMAGE]
     # Files in the working directory or the image can't configure it.
-    assert {"--config=", "--ignorefile=", "--image-src=remote", "--cache-dir=/c", "--timeout=20s"} <= set(argv)
-    assert {"--platform=none/none", "--max-image-size=10GB"} <= set(argv)
+    assert {"--config=", "--ignorefile=", "--image-src=remote", "--timeout=20s"} <= set(argv)
+    assert {f"--cache-dir={harness.root / 'cache'}", "--max-image-size=10GB"} <= set(argv)
     assert "--db-repository=mirror.example.com/db" in argv
     assert not [flag for flag in argv if flag.startswith("--java-db-repository")]
+
+
+async def _options(harness: Harness, name: str, **scan: str) -> list[str]:
+    """The values a scan gives one of Trivy's options."""
+    log = harness.root / "argv"
+    await harness.scan(f'printf "%s\\n" "$@" >{log}; {_write(_report())}', **scan)
+    return [line.partition("=")[2] for line in log.read_text().splitlines() if line.startswith(f"--{name}=")]
+
+
+async def test_an_index_cannot_know_the_platform_trivy_is_asked_for(harness):
+    (first,), (second,) = [await _options(harness, "platform") for _ in range(2)]
+    assert first != second
+    # With no system, or "*", Trivy takes the first one the index has.
+    assert len(first.partition("/")[0]) == 32
+
+
+async def test_a_digest_within_the_size_limit_is_not_measured_again(harness):
+    assert await _options(harness, "max-image-size", max_image_size="2GB") == ["2GB"]
+    assert await _options(harness, "max-image-size", max_image_size="2GB") == []
+    assert await _options(harness, "max-image-size", max_image_size="3GB") == []
+    # It passed 2GB, which says nothing about 1GB.
+    assert await _options(harness, "max-image-size", max_image_size="1GB") == ["1GB"]
+
+
+async def test_a_tag_is_always_measured(harness):
+    for _ in range(2):
+        assert await _options(harness, "max-image-size", image="ghcr.io/acme/app:v1") == ["10GB"]
+
+
+async def test_an_image_that_was_not_accepted_is_measured_again(harness):
+    with pytest.raises(ApplicationError):
+        await harness.scan("exit 1")
+    with pytest.raises(ApplicationError):
+        await harness.scan(_write(_report("sha256:" + "b" * 64)))
+    assert await _options(harness, "max-image-size") == ["10GB"]
+
+
+async def test_a_scan_needs_no_record_of_the_size(harness):
+    (harness.root / "cache").write_text("a file, not a directory")
+    for _ in range(2):
+        assert await _options(harness, "max-image-size") == ["10GB"]
 
 
 @pytest.mark.parametrize("image", ["quay.io/acme/app", "ghcr.io/other/app", "--server=http://example.com", "nginx"])

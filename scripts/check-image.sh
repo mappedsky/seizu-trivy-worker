@@ -68,4 +68,6 @@ import json, pathlib
 (report,) = (path for path in pathlib.Path("/var/lib/trivy/reports").rglob("*") if path.is_file())
 assert report.suffix == ".json", report
 assert json.loads(report.read_text())["Metadata"]["RepoDigests"]
+# So that the next scan does not download its layers again.
+assert (pathlib.Path("/var/cache/trivy/seizu-checked-sizes") / report.stem).is_file()
 '

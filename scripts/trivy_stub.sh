@@ -13,7 +13,7 @@ case "$image" in
     exit 1
     ;;
   *@sha256:de0eb0b3f2a4*)
-    printf 'FATAL\tFatal error\tremote error: no child with platform none/none in index\n' >&2
+    printf 'FATAL\tFatal error\tremote error: no child with platform 0123/none in index\n' >&2
     exit 1
     ;;
 esac

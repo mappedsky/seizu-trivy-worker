@@ -31,6 +31,10 @@ It makes outbound connections only, to the hosts in [Network access](#network-ac
 - **Give `/tmp` a volume with a size limit**, such as a Kubernetes `emptyDir` with
   `sizeLimit`. It holds the unpacked layers of the image being scanned and downloads of
   Trivy's databases, so allow for `TRIVY_MAX_IMAGE_SIZE` and about 2 GB more.
+- **Keep `/var/cache/trivy` between restarts, and name images by digest.** Trivy downloads
+  every layer of an image to check it against `TRIVY_MAX_IMAGE_SIZE`. The worker remembers
+  there which digests passed, and later scans of them download only layers whose analysis is
+  not cached. An image named by a tag is downloaded in full at every scan, because a tag can move.
 - The rest of the file system can be read-only, and the container needs no capabilities.
 
 ### Tags

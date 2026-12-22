@@ -12,6 +12,7 @@ installs.
 | `seizu_trivy_worker/activities.py` | The Temporal activity: checks one image, runs Trivy on it and saves the report |
 | `seizu_trivy_worker/images.py` | Reads image references and holds the registry allowlist. **The security boundary** |
 | `seizu_trivy_worker/reports.py` | Where reports go: a directory or S3 |
+| `seizu_trivy_worker/sizes.py` | Remembers which digests are within the size limit |
 | `seizu_trivy_worker/settings.py`, `worker.py` | Settings, checked at startup, and the entry point |
 | `seizu_trivy_worker/process.py`, `runtime.py` | Running a command, and the Temporal worker. Nothing about Trivy |
 | `scripts/check-image.sh`, `scripts/check_scan.py` | Run the plugin's workflow on a built image, with a real scan |
@@ -33,8 +34,10 @@ installs.
 - **One report for each digest,** wherever the image was scanned, and never readable half
   written. Cartography matches reports by digest and reads the whole location as the
   current state, so a second report would keep findings alive. The last scan to finish wins.
-- **Never report on a multi-platform index.** `--platform=none/none` makes Trivy fail on
-  one, and `make check` scans a real one. Its message decides only between refused and failed.
+- **Never report on a multi-platform index.** Asking for a platform it does not have makes
+  Trivy fail on one, and `make check` scans a real one. An index names its own platforms, so
+  the one asked for is random for each scan. The message decides only between refused and failed.
+- **Skip the size check only for a digest that passed it** (`sizes.py`), never for a tag.
 - **Payload fields** are added in the plugin, with defaults. A field this worker must
   not ignore needs a new activity name there.
 - **The version starts with Trivy's.** `tests/test_image.py` and `make check` check it.
