@@ -10,7 +10,7 @@ import sys
 import uuid
 
 from seizu_trivy_worker_plugin.payloads import STATUS_COMPLETED_WITH_ERRORS, TrivyScanInput
-from seizu_trivy_worker_plugin.workflows import TrivyImageScanWorkflow
+from seizu_trivy_worker_plugin.workflows import WORKFLOWS, TrivyImageScanWorkflow
 from temporalio.client import Client
 from temporalio.worker import Worker
 
@@ -33,7 +33,7 @@ _IMAGES = [
 async def check(client: Client, task_queue: str) -> list[str]:
     """What the worker got wrong; empty when nothing."""
     seizu_queue = f"seizu-{uuid.uuid4()}"
-    async with Worker(client, task_queue=seizu_queue, workflows=[TrivyImageScanWorkflow]):
+    async with Worker(client, task_queue=seizu_queue, workflows=WORKFLOWS):
         result = await client.execute_workflow(
             TrivyImageScanWorkflow.run,
             TrivyScanInput(
@@ -47,11 +47,13 @@ async def check(client: Client, task_queue: str) -> list[str]:
             id=f"check-{uuid.uuid4()}",
             task_queue=seizu_queue,
         )
-    missing, other, lookalike, option, scanned = result.images
+    by_name = {image.image: image for image in result.images}
+    missing, other, lookalike, option, scanned = (by_name[image] for image in _IMAGES)
     checks = {
         "a scan with failed images completes with errors": result.status == STATUS_COMPLETED_WITH_ERRORS,
         "reports an image that does not exist": missing.status == "failed" and "Trivy exited 1" in missing.error,
-        "refuses a registry that is not allowed": "TRIVY_ALLOWED_REGISTRIES" in other.error,
+        "refuses a registry that is not allowed": (other.status, "TRIVY_ALLOWED_REGISTRIES" in other.error)
+        == ("refused", True),
         "refuses a host that only looks allowed": "TRIVY_ALLOWED_REGISTRIES" in lookalike.error,
         "refuses an option in place of an image": "not a container image reference" in option.error,
         "scans an image after failures": scanned.status == "completed",
