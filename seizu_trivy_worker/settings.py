@@ -4,7 +4,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from seizu_trivy_worker.images import AllowedRegistries
+from seizu_trivy_worker.images import AllowedRegistries, require_https
 
 _SIZE = re.compile(r"([1-9][0-9]*)(MB|GB)")
 _UNIT_BYTES = {"MB": 10**6, "GB": 10**9}
@@ -49,6 +49,13 @@ class Settings:
         location = read("TRIVY_RESULTS_LOCATION")
         if not location:
             raise ValueError("TRIVY_RESULTS_LOCATION must be set, to s3://bucket/prefix or an absolute path")
+        databases = {name: read(name) for name in ("TRIVY_DB_REPOSITORY", "TRIVY_JAVA_DB_REPOSITORY")}
+        for name, repositories in databases.items():
+            try:
+                for repository in repositories.split(","):
+                    require_https(repository.strip().partition("/")[0])
+            except ValueError as exc:
+                raise ValueError(f"{name}: {exc}") from None
         sizes = {
             "TRIVY_MAX_IMAGE_SIZE": read("TRIVY_MAX_IMAGE_SIZE", cls.max_image_size),
             "TRIVY_MAX_REPORT_SIZE": read("TRIVY_MAX_REPORT_SIZE", cls.max_report_size),
@@ -67,8 +74,8 @@ class Settings:
             task_queue=read("TRIVY_TASK_QUEUE", cls.task_queue),
             trivy_bin=read("TRIVY_BIN", cls.trivy_bin),
             cache_dir=read("TRIVY_CACHE_DIR", cls.cache_dir),
-            db_repository=read("TRIVY_DB_REPOSITORY"),
-            java_db_repository=read("TRIVY_JAVA_DB_REPOSITORY"),
+            db_repository=databases["TRIVY_DB_REPOSITORY"],
+            java_db_repository=databases["TRIVY_JAVA_DB_REPOSITORY"],
             max_image_size=sizes["TRIVY_MAX_IMAGE_SIZE"],
             max_report_size=sizes["TRIVY_MAX_REPORT_SIZE"],
         )

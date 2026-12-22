@@ -1,6 +1,6 @@
 import pytest
 
-from seizu_trivy_worker.images import AllowedRegistries, ImageRefusedError, parse_image
+from seizu_trivy_worker.images import AllowedRegistries, ImageRefusedError, may_use_http, parse_image
 
 DIGEST = "sha256:" + "a" * 64
 
@@ -89,3 +89,23 @@ def test_only_listed_registries_are_scanned(allowed: str, image: str, scanned: b
 def test_a_list_that_is_empty_or_unclear_is_an_error(value: str) -> None:
     with pytest.raises(ValueError, match="registr"):
         AllowedRegistries.parse(value)
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("10.0.0.5", True),
+        ("172.16.3.4:5000", True),
+        ("192.168.1.1", True),
+        ("127.0.0.1:5000", True),
+        ("localhost", True),
+        ("localhost:5000", True),
+        ("registry.localhost:5000", True),
+        ("registry.example.com:5000", False),
+        ("localhost.example.com", False),
+        ("10.0.0.5.example.com", False),
+        ("8.8.8.8", False),
+    ],
+)
+def test_hosts_trivy_may_reach_without_tls(host, expected):
+    assert may_use_http(host) is expected

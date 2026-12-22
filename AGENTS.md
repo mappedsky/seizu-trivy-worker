@@ -25,6 +25,9 @@ installs.
   worker's credentials. Hosts that registry then names are up to the network, so never
   describe the allowlist as a limit on connections. Compare whole host names, never patterns or substrings, and
   give Trivy only a reference that `parse_image` built.
+- **Registries are HTTPS only.** `require_https` refuses the hosts for which Trivy's registry
+  library falls back to HTTP. Compare it with `Registry.Scheme` in go-containerregistry when
+  upgrading Trivy, and use it for any new setting that names a registry.
 - **Where reports go is a setting,** never part of a payload, and so is every Trivy
   option. A new one is a constant or a worker variable.
 - **Trivy's environment is `_PASSED_ENV` alone.** Never pass on `TRIVY_*`: each one is

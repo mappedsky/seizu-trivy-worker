@@ -16,6 +16,8 @@ from dataclasses import dataclass
 logger = logging.getLogger(__name__)
 
 _TERMINATE_GRACE_SECONDS = 10.0
+# For reading the last output of a command that was stopped.
+_DRAIN_GRACE_SECONDS = 1.0
 _OUTPUT_TAIL_MAX_BYTES = 16 * 1024
 # Pathologically long unterminated output lines are flushed at this size.
 _LOG_LINE_MAX_BYTES = 8 * 1024
@@ -87,7 +89,10 @@ async def _terminate(process: asyncio.subprocess.Process) -> None:
 async def run(
     argv: Sequence[str], *, env: Mapping[str, str], cwd: str, timeout_seconds: float, label: str
 ) -> ProcessResult:
-    """Run ``argv``, stopping it after ``timeout_seconds`` or when canceled."""
+    """Run ``argv`` until it ends and closes its output.
+
+    Stops it after ``timeout_seconds``, or when canceled.
+    """
     started = time.monotonic()
     process = await asyncio.create_subprocess_exec(
         *argv,
@@ -105,11 +110,15 @@ async def run(
     timed_out = False
     try:
         try:
-            await asyncio.wait_for(process.wait(), timeout=timeout_seconds)
+            # Its output too: a child can hold that open after the command has ended.
+            async with asyncio.timeout(timeout_seconds):
+                await process.wait()
+                await asyncio.shield(drain_task)
         except TimeoutError:
             timed_out = True
             await _terminate(process)
-        await drain_task
+            # Not to its end: a child that left the process group may still hold it.
+            await asyncio.wait({drain_task}, timeout=_DRAIN_GRACE_SECONDS)
     except asyncio.CancelledError:
         logger.warning("%s canceled, stopping it", label)
         await _terminate(process)

@@ -8,6 +8,7 @@ This does not limit where Trivy connects: a listed registry names the hosts that
 Trivy in and serve layers. Only the network can limit those (README.md).
 """
 
+import ipaddress
 import re
 from dataclasses import dataclass
 
@@ -40,6 +41,30 @@ class ImageReference:
 
 def is_digest(value: str) -> bool:
     return _DIGEST.fullmatch(value) is not None
+
+
+def may_use_http(host: str) -> bool:
+    """Whether Trivy falls back to plain HTTP for a registry, sending credentials with it.
+
+    Its registry library does so for local names and private addresses, with no option to
+    turn it off.
+    """
+    name = host.partition(":")[0]
+    if name == "localhost" or name.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(name).is_private
+    except ValueError:
+        return False
+
+
+def require_https(host: str) -> None:
+    """Raise ``ValueError`` if Trivy may reach the registry without TLS."""
+    if may_use_http(host):
+        raise ValueError(
+            f"{host} is a local name or a private address, for which Trivy falls back to plain HTTP and"
+            " sends credentials with it. Use a DNS name with a certificate"
+        )
 
 
 def _split_registry(name: str) -> tuple[str, str]:
@@ -94,6 +119,7 @@ class AllowedRegistries:
                     f"{item!r} is not a registry. Name each as host[:port], optionally with the start of a"
                     " repository name, without a scheme or a wildcard"
                 )
+            require_https(host)
             entries.append((_DOCKER_HUB if host in _DOCKER_HUB_ALIASES else host, prefix))
         if not entries:
             raise ValueError("at least one registry must be listed")

@@ -28,6 +28,23 @@ async def test_connect_gives_up_when_shutdown_is_requested(monkeypatch):
     connect.assert_awaited_once()
 
 
+async def test_shutdown_does_not_wait_for_a_stalled_connection(monkeypatch):
+    canceled = asyncio.Event()
+
+    async def stall(*_args: object, **_kwargs: object) -> None:
+        try:
+            await asyncio.sleep(30)
+        finally:
+            canceled.set()
+
+    monkeypatch.setattr(runtime.Client, "connect", stall)
+    shutdown = asyncio.Event()
+    asyncio.get_running_loop().call_later(0.05, shutdown.set)
+    async with asyncio.timeout(5):
+        assert await runtime._connect("temporal:7233", "default", shutdown) is None
+    assert canceled.is_set()
+
+
 async def test_nothing_is_polled_when_shutdown_precedes_temporal(monkeypatch):
     monkeypatch.setattr(runtime, "_install_shutdown_handlers", lambda event: None)
     monkeypatch.setattr(runtime, "_connect", AsyncMock(return_value=None))
@@ -49,6 +66,12 @@ async def test_it_does_not_start_without_registries_and_a_location(monkeypatch, 
     with pytest.raises(SystemExit, match=missing):
         await worker._run_worker()
     serve.assert_not_awaited()
+
+
+@pytest.mark.parametrize("name", ["TRIVY_ALLOWED_REGISTRIES", "TRIVY_DB_REPOSITORY", "TRIVY_JAVA_DB_REPOSITORY"])
+def test_a_registry_trivy_may_reach_without_tls_is_not_accepted(name):
+    with pytest.raises(ValueError, match=f"{name}.*10.1.2.3:5000.*HTTP"):
+        Settings.from_env({**_REQUIRED, name: "ghcr.io/acme/db,10.1.2.3:5000/db"})
 
 
 async def test_a_bad_location_stops_startup(monkeypatch):

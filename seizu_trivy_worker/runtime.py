@@ -30,6 +30,19 @@ def _install_shutdown_handlers(shutdown_event: asyncio.Event) -> None:
         loop.add_signal_handler(sig, _request_shutdown, sig)
 
 
+async def _connect_once(address: str, namespace: str, shutdown_event: asyncio.Event) -> Client | None:
+    """One attempt, given up for ``None`` when shutdown is requested."""
+    connecting = asyncio.create_task(Client.connect(address, namespace=namespace))
+    stopping = asyncio.create_task(shutdown_event.wait())
+    try:
+        await asyncio.wait({connecting, stopping}, return_when=asyncio.FIRST_COMPLETED)
+        return connecting.result() if connecting.done() else None
+    finally:
+        connecting.cancel()
+        stopping.cancel()
+        await asyncio.gather(connecting, stopping, return_exceptions=True)
+
+
 async def _connect(address: str, namespace: str, shutdown_event: asyncio.Event) -> Client | None:
     """Connect to Temporal, retrying with capped backoff until it answers.
 
@@ -40,7 +53,7 @@ async def _connect(address: str, namespace: str, shutdown_event: asyncio.Event) 
     delay = CONNECT_INITIAL_DELAY_SECONDS
     while True:
         try:
-            return await Client.connect(address, namespace=namespace)
+            return await _connect_once(address, namespace, shutdown_event)
         except (RuntimeError, RPCError) as exc:
             logger.warning("Temporal at %s is not reachable yet; retrying in %.0fs: %s", address, delay, exc)
         try:

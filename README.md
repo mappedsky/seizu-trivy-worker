@@ -89,6 +89,10 @@ repository name: `ghcr.io`, `ghcr.io/acme`, `registry.example.com:5000`. List ea
 Amazon ECR account and region. There are no wildcards. Docker Hub is `docker.io`, and
 its official images are in `docker.io/library`.
 
+**Registries are reached over HTTPS only.** For `localhost` and private IP addresses, Trivy
+falls back to plain HTTP and sends the registry's credentials with it, so the worker does not
+start with one listed here or as a database mirror. Use a DNS name with a certificate.
+
 ### Images it refuses
 
 Besides images in other registries and over the size limits, it refuses **multi-platform

@@ -2,6 +2,7 @@ import asyncio
 import json
 import pathlib
 import stat
+import sys
 import time
 
 import pytest
@@ -247,3 +248,33 @@ async def test_a_canceled_command_is_stopped(tmp_path):
         await task
     await asyncio.sleep(1.2)
     assert not marker.exists()
+
+
+async def test_a_child_that_keeps_the_output_open_does_not_outlast_the_limit(tmp_path):
+    late = tmp_path / "late"
+    started = time.monotonic()
+    result = await process.run(
+        ["/bin/sh", "-c", f"(sleep 4; touch {late}) & echo done"],
+        env={"PATH": "/usr/bin:/bin"},
+        cwd=str(tmp_path),
+        timeout_seconds=1,
+        label="test",
+    )
+    assert (result.timed_out, result.output_tail) == (True, "done\n")
+    assert time.monotonic() - started < 3
+    await asyncio.sleep(3.5)
+    assert not late.exists()
+
+
+async def test_a_child_out_of_reach_does_not_outlast_the_limit(tmp_path):
+    """One in a session of its own survives the stop, and still holds the output."""
+    started = time.monotonic()
+    result = await process.run(
+        [sys.executable, "-c", "import subprocess; subprocess.Popen(['sleep', '8'], start_new_session=True)"],
+        env={"PATH": "/usr/bin:/bin"},
+        cwd=str(tmp_path),
+        timeout_seconds=1,
+        label="test",
+    )
+    assert result.timed_out
+    assert time.monotonic() - started < 6

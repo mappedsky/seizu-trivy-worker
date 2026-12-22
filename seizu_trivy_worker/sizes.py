@@ -5,7 +5,9 @@ analysis it has cached. A digest always names the same content, so one check is 
 """
 
 import logging
+import os
 import pathlib
+import uuid
 
 logger = logging.getLogger(__name__)
 
@@ -28,9 +30,15 @@ class CheckedSizes:
 
     def add(self, digest: str, limit: int) -> None:
         """Record that Trivy measured the image and accepted it under ``limit`` bytes."""
+        # Never readable half written: a number cut short is a smaller limit.
+        partial = self._directory / f".{uuid.uuid4().hex}.partial"
         try:
             self._directory.mkdir(parents=True, exist_ok=True)
-            self._path(digest).write_text(str(limit))
+            try:
+                partial.write_text(str(limit))
+                os.replace(partial, self._path(digest))
+            finally:
+                partial.unlink(missing_ok=True)
         except OSError as exc:
             # The next scan only measures it again.
             logger.warning("Could not record that %s is within the size limit: %s", digest, exc)
