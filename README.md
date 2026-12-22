@@ -1,0 +1,165 @@
+# seizu-trivy-worker
+
+A container image that scans container images for vulnerabilities with
+[Trivy](https://trivy.dev), for [Seizu](https://github.com/mappedsky/seizu)'s
+workflows: Trivy's released binary, pinned, plus a small
+[Temporal](https://temporal.io) activity worker.
+
+The `trivy_image_scan` activity and its workflow belong to
+[seizu-trivy-worker-plugin](https://github.com/mappedsky/seizu-trivy-worker-plugin),
+which Seizu's image includes. This image downloads each image straight from its
+registry, without a container runtime, scans it, and writes one JSON report.
+
+## Running it
+
+```bash
+docker run \
+  -e TEMPORAL_ADDRESS=temporal:7233 \
+  -e TRIVY_ALLOWED_REGISTRIES=123456789012.dkr.ecr.us-east-1.amazonaws.com,ghcr.io/acme \
+  -e TRIVY_RESULTS_LOCATION=s3://acme-security-reports/trivy \
+  -v trivy-cache:/var/cache/trivy \
+  ghcr.io/mappedsky/seizu-trivy-worker:0.77.0
+```
+
+It makes outbound connections only: to Temporal, the registries you allow and the hosts
+they serve layers from, S3, and `mirror.gcr.io` or `ghcr.io` for Trivy's databases.
+
+- **Each worker scans one image at a time.** For more, run more replicas and set
+  `TRIVY_PARALLEL_SCANS` in Seizu to their number.
+- **Give each replica its own `/var/cache/trivy`.** It holds Trivy's vulnerability
+  database, about 2 GB unpacked, and more once an image has Java packages. Trivy locks
+  it, so replicas can't share one. Without a volume, each start downloads it again.
+- `/tmp` needs room for the layers of the image being scanned. The rest of the file
+  system can be read-only, and the container needs no capabilities.
+
+### Tags
+
+| Tag | Published from |
+|---|---|
+| `0.77.0`, `latest` | The `v0.77.0` release |
+| `edge` | The latest commit on `main` |
+| `sha-<commit>` | Every commit on `main`, and every release |
+
+A version is the Trivy release in the image, with an optional fourth number for our own
+fixes. It is independent of the plugin's and Seizu's versions: upgrade the worker
+whenever a new Trivy is out.
+
+Images carry a signed provenance attestation:
+
+```bash
+gh attestation verify oci://ghcr.io/mappedsky/seizu-trivy-worker:0.77.0 \
+  --repo mappedsky/seizu-trivy-worker
+```
+
+## Configuration
+
+| Variable | Default | What it controls |
+|---|---|---|
+| `TRIVY_ALLOWED_REGISTRIES` | required | Comma-separated registries whose images may be scanned, below |
+| `TRIVY_RESULTS_LOCATION` | required | Where reports go: `s3://bucket/prefix` or an absolute path |
+| `TRIVY_RESULTS_S3_BUCKET_OWNER` | none | The AWS account that must own the bucket. S3 refuses the write otherwise |
+| `TEMPORAL_ADDRESS` | `localhost:7233` | Temporal's frontend |
+| `TEMPORAL_NAMESPACE` | `default` | The namespace Seizu uses |
+| `TRIVY_TASK_QUEUE` | `seizu-trivy` | The task queue to poll. Set the same value on Seizu's web service and Temporal worker |
+| `TRIVY_CACHE_DIR` | `/var/cache/trivy` | Trivy's databases and layer cache |
+| `TRIVY_DB_REPOSITORY`, `TRIVY_JAVA_DB_REPOSITORY` | Trivy's own | Mirrors of Trivy's databases |
+| `LOG_LEVEL` | `INFO` | The worker's own log level |
+
+Trivy's other `TRIVY_*` variables have no effect here.
+
+### Allowed registries
+
+Trivy signs in to the registry an image names, with this worker's credentials. The
+images come from a workflow's query, so **a registry you did not list is never
+contacted**.
+
+An entry is a host, with its port if it has one, and optionally the start of a
+repository name: `ghcr.io`, `ghcr.io/acme`, `registry.example.com:5000`. List each
+Amazon ECR account and region. There are no wildcards. Docker Hub is `docker.io`, and
+its official images are in `docker.io/library`.
+
+### Registry credentials
+
+| Registry | Credentials |
+|---|---|
+| Amazon ECR | The AWS SDK's usual ones: a role for the pod or task, or `AWS_*` variables. Needs `ecr:GetAuthorizationToken`, `ecr:BatchGetImage` and `ecr:GetDownloadUrlForLayer` |
+| Google Artifact Registry | Workload identity, or a key file named by `GOOGLE_APPLICATION_CREDENTIALS` |
+| Azure Container Registry | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_CLIENT_SECRET` or `AZURE_FEDERATED_TOKEN_FILE` |
+| Any other | A Docker `config.json` mounted at `/etc/trivy/docker/config.json`, which holds credentials for each registry. Credential helpers are not in the image |
+
+`TRIVY_USERNAME` and `TRIVY_PASSWORD` are not supported: Trivy would send them to every
+registry. Give the worker read access only.
+
+## Where reports go
+
+Each image has one report, replaced by every new scan:
+
+```
+<location>/<registry>/<repository>/sha256-<digest>.json
+```
+
+A `:` in the registry becomes `_`. A reader never sees part of a report.
+
+- **S3** suits most deployments: several workers can write to it, and it needs no
+  shared volume. Writing needs `s3:PutObject` under the prefix and nothing else (and
+  `kms:GenerateDataKey` for a bucket with its own KMS key). Bucket settings such as
+  encryption are yours. Set `TRIVY_RESULTS_S3_BUCKET_OWNER` if you know the account.
+- **A directory** suits one host, or a volume that several pods can mount. It must be
+  writable by uid 10001. `/var/lib/trivy/reports` in the image already is.
+
+Give reports a prefix or directory of their own. **Whoever can write there can change
+what your graph says about vulnerabilities.**
+
+Reports of images you no longer scan stay. Remove them with an S3 lifecycle rule, with
+an expiry well above the time between scans.
+
+### Loading them with cartography
+
+Cartography's `trivy` module reads every report in one location, and matches each to an
+image in the graph by digest. On
+[seizu-cartography-worker](https://github.com/mappedsky/seizu-cartography-worker):
+
+- **S3:** set `CARTOGRAPHY_TRIVY_SOURCE` to the same URL, ending with `/`, as in
+  `s3://bucket/prefix/`. This needs version `0.146.0.1` or later.
+- **A directory:** mount it at `/etc/cartography/reports/trivy`, read-only.
+
+The module removes findings it did not see again. It must therefore find the reports of
+all images, not only the last scan's, which is why this worker keeps one location.
+
+## Security model
+
+- **The worker trusts no payload.** Anyone who can write to the task queue can send
+  one. A payload names an image and a time limit; the image is checked here against the
+  allowed registries, whatever Seizu checked before.
+- **Users choose images, never commands, registries or locations.** The worker builds
+  Trivy's argument list itself and never uses a shell.
+- **Trivy gets a minimal environment:** what it needs to reach and sign in to registries.
+- **Images are untrusted.** Trivy unpacks them in a temporary directory, ignores
+  configuration files, and makes no requests about their contents. It still holds the
+  worker's credentials while it does, so give them read access to images and write
+  access to reports, and nothing more.
+- **Nothing of Seizu's is here** but the plugin package: no settings or credentials.
+- **Every input is pinned:** images by digest, Python packages by hash, actions and
+  hooks by commit. The image runs as uid 10001. Trivy's telemetry is off.
+
+Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
+
+## Developing
+
+```bash
+make test    # unit tests, including the plugin's workflow against this code
+make lint    # pre-commit on every file, including mypy
+make check   # build the image, then run the plugin's workflow and a real scan on it
+```
+
+### Upgrading Trivy
+
+1. Change the release and digest in the `Dockerfile`, to a release at least seven days
+   old. Trivy's releases
+   [have been compromised before](https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23),
+   so check its advisories first.
+2. Set this repository's version in `pyproject.toml`, and `__version__` in
+   `seizu_trivy_worker/__init__.py`, to the same release. Run `uv lock`.
+3. Run `make check`, merge, and tag `v<version>`.
+
+For a fix of our own, add or raise the fourth number of the version instead.

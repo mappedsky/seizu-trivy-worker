@@ -1,0 +1,175 @@
+import asyncio
+import json
+import pathlib
+import stat
+import time
+
+import pytest
+from seizu_trivy_worker_plugin.payloads import TrivyImageScanInput
+from temporalio.exceptions import ApplicationError
+from temporalio.testing import ActivityEnvironment
+
+from seizu_trivy_worker import process
+from seizu_trivy_worker.activities import TrivyActivities
+from seizu_trivy_worker.images import AllowedRegistries
+from seizu_trivy_worker.reports import DirectoryStore
+from seizu_trivy_worker.settings import Settings
+
+DIGEST = "sha256:" + "a" * 64
+IMAGE = f"ghcr.io/acme/app@{DIGEST}"
+_FIND_OUTPUT = 'for a in "$@"; do case "$a" in --output=*) out="${a#--output=}";; esac; done; '
+
+
+class Harness:
+    def __init__(self, root: pathlib.Path) -> None:
+        self.root = root
+        self.reports = root / "reports"
+
+    async def scan(self, body: str, image: str = IMAGE, timeout: int = 20, **settings: str):
+        stub = self.root / "trivy-stub"
+        stub.write_text(f"#!/bin/sh\n{_FIND_OUTPUT}\n{body}\n")
+        stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+        config = Settings(
+            allowed_registries=AllowedRegistries.parse("ghcr.io/acme"),
+            results_location=str(self.reports),
+            trivy_bin=str(stub),
+            **settings,
+        )
+        activities = TrivyActivities(config, DirectoryStore(str(self.reports)))
+        return await ActivityEnvironment().run(
+            activities.scan_image, TrivyImageScanInput(image=image, timeout_seconds=timeout)
+        )
+
+    def saved(self) -> list[pathlib.Path]:
+        return [path for path in self.reports.rglob("*") if path.is_file()]
+
+
+@pytest.fixture
+def harness(tmp_path) -> Harness:
+    return Harness(tmp_path)
+
+
+def _write(report: object) -> str:
+    return f"cat >\"$out\" <<'EOF'\n{json.dumps(report)}\nEOF"
+
+
+def _report(digest: str = DIGEST, **extra: object) -> dict[str, object]:
+    return {"Metadata": {"RepoDigests": [f"ghcr.io/acme/app@{digest}"]}, **extra}
+
+
+async def test_a_scan_saves_trivys_report_unchanged(harness):
+    report = _report(
+        Results=[{"Vulnerabilities": [{"Severity": "HIGH"}, {"Severity": "LOW"}]}, {"Vulnerabilities": None}]
+    )
+    result = await harness.scan(_write(report))
+    assert (result.status, result.image, result.digest) == ("completed", IMAGE, DIGEST)
+    assert result.vulnerabilities == {"HIGH": 1, "LOW": 1}
+    (saved,) = harness.saved()
+    assert saved == harness.reports / result.report
+    assert json.loads(saved.read_text()) == report
+
+
+async def test_a_tag_is_saved_under_the_digest_it_resolved_to(harness):
+    result = await harness.scan(_write(_report()), image="ghcr.io/acme/app:v1")
+    assert result.digest == DIGEST
+    assert result.report == f"ghcr.io/acme/app/sha256-{'a' * 64}.json"
+
+
+async def test_the_command_is_built_here(harness):
+    log = harness.root / "argv"
+    await harness.scan(
+        f'printf "%s\\n" "$@" >{log}; {_write(_report())}', db_repository="mirror.example.com/db", cache_dir="/c"
+    )
+    argv = log.read_text().splitlines()
+    assert argv[0] == "image"
+    assert argv[-2:] == ["--", IMAGE]
+    # Files in the working directory or the image can't configure it.
+    assert {"--config=", "--ignorefile=", "--image-src=remote", "--cache-dir=/c", "--timeout=20s"} <= set(argv)
+    assert "--db-repository=mirror.example.com/db" in argv
+    assert not [flag for flag in argv if flag.startswith("--java-db-repository")]
+
+
+@pytest.mark.parametrize("image", ["quay.io/acme/app", "ghcr.io/other/app", "--server=http://example.com", "nginx"])
+async def test_a_refused_image_never_starts_trivy(harness, image):
+    marker = harness.root / "ran"
+    with pytest.raises(ApplicationError) as excinfo:
+        await harness.scan(f"touch {marker}", image=image)
+    assert (excinfo.value.type, excinfo.value.non_retryable) == ("TrivyImageRefused", True)
+    assert not marker.exists()
+
+
+async def test_trivy_gets_registry_credentials_and_nothing_else(harness, monkeypatch):
+    log = harness.root / "env"
+    monkeypatch.setenv("AWS_ROLE_ARN", "role")
+    monkeypatch.setenv("DOCKER_CONFIG", "/docker")
+    for name in ("TRIVY_USERNAME", "TRIVY_INSECURE", "TRIVY_RESULTS_LOCATION", "AWS_ENDPOINT_URL_S3", "OTHER_SECRET"):
+        monkeypatch.setenv(name, "must-not-leak")
+    await harness.scan(f"env >{log}; {_write(_report())}")
+    text = log.read_text()
+    assert "AWS_ROLE_ARN=role" in text
+    assert "DOCKER_CONFIG=/docker" in text
+    assert "must-not-leak" not in text
+
+
+async def test_trivys_own_error_is_reported(harness):
+    with pytest.raises(ApplicationError) as excinfo:
+        await harness.scan('echo "INFO noise"; printf "FATAL\\tunable to find the image\\n" >&2; exit 1')
+    assert excinfo.value.type == "TrivyScanFailed"
+    assert not excinfo.value.non_retryable
+    assert str(excinfo.value).endswith("Trivy exited 1: unable to find the image")
+    assert harness.saved() == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "true",
+        'echo "not json" >"$out"',
+        'echo "[]" >"$out"',
+        'echo "{}" >"$out"',
+        _write({"Metadata": {"RepoDigests": []}}),
+        _write({"Metadata": {"RepoDigests": ["ghcr.io/acme/app@../../escape"]}}),
+    ],
+)
+async def test_an_unusable_report_is_a_failure_and_is_not_saved(harness, body):
+    with pytest.raises(ApplicationError) as excinfo:
+        await harness.scan(body)
+    assert excinfo.value.type == "TrivyScanFailed"
+    assert harness.saved() == []
+
+
+async def test_a_report_that_cannot_be_saved_has_its_own_error(harness):
+    harness.reports.write_text("a file, not a directory")
+    with pytest.raises(ApplicationError) as excinfo:
+        await harness.scan(_write(_report()))
+    assert excinfo.value.type == "TrivyReportNotSaved"
+
+
+async def test_a_scan_past_its_limit_is_stopped_with_its_children(harness, monkeypatch):
+    monkeypatch.setattr("seizu_trivy_worker.activities._TIMEOUT_GRACE_SECONDS", 0)
+    late = harness.root / "late"
+    started = time.monotonic()
+    with pytest.raises(ApplicationError, match="did not finish within 1s"):
+        await harness.scan(f"(sleep 3; touch {late}) & sleep 30", timeout=1)
+    assert time.monotonic() - started < 10
+    await asyncio.sleep(2.5)
+    assert not late.exists()
+
+
+async def test_a_canceled_command_is_stopped(tmp_path):
+    marker = tmp_path / "late"
+    task = asyncio.create_task(
+        process.run(
+            ["/bin/sh", "-c", f"sleep 1; touch {marker}"],
+            env={"PATH": "/usr/bin:/bin"},
+            cwd=str(tmp_path),
+            timeout_seconds=30,
+            label="test",
+        )
+    )
+    await asyncio.sleep(0.2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(1.2)
+    assert not marker.exists()
