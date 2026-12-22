@@ -1,0 +1,5 @@
+# Only what the Dockerfile copies or mounts.
+*
+!pyproject.toml
+!uv.lock
+!seizu_trivy_worker/*.py
