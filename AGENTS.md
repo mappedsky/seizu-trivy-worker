@@ -20,8 +20,9 @@ installs.
 
 - **Check every payload here.** Validation in Seizu is a courtesy to users; a payload
   can come from anyone who can write to the task queue.
-- **A registry is contacted only if the operator listed it.** Trivy sends it this
-  worker's credentials. Compare whole host names, never patterns or substrings, and
+- **An image is scanned only if the operator listed its registry.** Trivy sends it this
+  worker's credentials. Hosts that registry then names are up to the network, so never
+  describe the allowlist as a limit on connections. Compare whole host names, never patterns or substrings, and
   give Trivy only a reference that `parse_image` built.
 - **Where reports go is a setting,** never part of a payload, and so is every Trivy
   option. A new one is a constant or a worker variable.
@@ -29,8 +30,11 @@ installs.
   an option, and `TRIVY_USERNAME` and `TRIVY_PASSWORD` go to every registry.
 - **What Trivy reads and writes is untrusted.** Use nothing from a report unchecked,
   above all in a report's name.
-- **One report for each image,** at a name that does not change between scans, and never
-  readable half written. Cartography reads the whole location as the current state.
+- **One report for each digest,** wherever the image was scanned, and never readable half
+  written. Cartography matches reports by digest and reads the whole location as the
+  current state, so a second report would keep findings alive. The last scan to finish wins.
+- **Never report on a multi-platform index.** `--platform=none/none` makes Trivy fail on
+  one, and `make check` scans a real one. Its message decides only between refused and failed.
 - **Payload fields** are added in the plugin, with defaults. A field this worker must
   not ignore needs a new activity name there.
 - **The version starts with Trivy's.** `tests/test_image.py` and `make check` check it.

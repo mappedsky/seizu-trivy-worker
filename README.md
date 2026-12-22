@@ -21,16 +21,17 @@ docker run \
   ghcr.io/mappedsky/seizu-trivy-worker:0.77.0
 ```
 
-It makes outbound connections only: to Temporal, the registries you allow and the hosts
-they serve layers from, S3, and `mirror.gcr.io` or `ghcr.io` for Trivy's databases.
+It makes outbound connections only, to the hosts in [Network access](#network-access).
 
 - **Each worker scans one image at a time.** For more, run more replicas and set
   `TRIVY_PARALLEL_SCANS` in Seizu to their number.
 - **Give each replica its own `/var/cache/trivy`.** It holds Trivy's vulnerability
   database, about 2 GB unpacked, and more once an image has Java packages. Trivy locks
   it, so replicas can't share one. Without a volume, each start downloads it again.
-- `/tmp` needs room for the layers of the image being scanned. The rest of the file
-  system can be read-only, and the container needs no capabilities.
+- **Give `/tmp` a volume with a size limit**, such as a Kubernetes `emptyDir` with
+  `sizeLimit`. It holds the unpacked layers of the image being scanned and downloads of
+  Trivy's databases, so allow for `TRIVY_MAX_IMAGE_SIZE` and about 2 GB more.
+- The rest of the file system can be read-only, and the container needs no capabilities.
 
 ### Tags
 
@@ -63,6 +64,8 @@ gh attestation verify oci://ghcr.io/mappedsky/seizu-trivy-worker:0.77.0 \
 | `TRIVY_TASK_QUEUE` | `seizu-trivy` | The task queue to poll. Set the same value on Seizu's web service and Temporal worker |
 | `TRIVY_CACHE_DIR` | `/var/cache/trivy` | Trivy's databases and layer cache |
 | `TRIVY_DB_REPOSITORY`, `TRIVY_JAVA_DB_REPOSITORY` | Trivy's own | Mirrors of Trivy's databases |
+| `TRIVY_MAX_IMAGE_SIZE` | `10GB` | Images larger than this, packed or unpacked, are refused. In whole `MB` or `GB` |
+| `TRIVY_MAX_REPORT_SIZE` | `100MB` | An image with a larger report is refused. This worker and cartography read a report into memory, which takes several times its size |
 | `LOG_LEVEL` | `INFO` | The worker's own log level |
 
 Trivy's other `TRIVY_*` variables have no effect here.
@@ -70,13 +73,50 @@ Trivy's other `TRIVY_*` variables have no effect here.
 ### Allowed registries
 
 Trivy signs in to the registry an image names, with this worker's credentials. The
-images come from a workflow's query, so **a registry you did not list is never
-contacted**.
+images come from a workflow's query, so **an image in a registry you did not list is
+refused**.
+
+This decides which images are scanned, not where the worker connects: a registry tells
+Trivy which host to sign in at, and which hosts serve its layers. Limit those with
+[your network](#network-access).
 
 An entry is a host, with its port if it has one, and optionally the start of a
 repository name: `ghcr.io`, `ghcr.io/acme`, `registry.example.com:5000`. List each
 Amazon ECR account and region. There are no wildcards. Docker Hub is `docker.io`, and
 its official images are in `docker.io/library`.
+
+### Images it refuses
+
+Besides images in other registries and over the size limits, it refuses **multi-platform
+images**: a tag or digest that names the index of several platforms. Trivy would scan
+one platform and report it under the index's digest, which cartography can't match. Name
+the image of each platform by its own digest.
+
+### Network access
+
+A registry you allow can send Trivy to other hosts, so keep the worker off networks where
+that would matter, and **allow only the outbound connections it needs**:
+
+| Destination | For |
+|---|---|
+| Temporal | Work and results |
+| The registries you allow | Manifests |
+| Their sign-in hosts | `auth.docker.io` for Docker Hub; `api.ecr.<region>.amazonaws.com` and `sts.<region>.amazonaws.com` for Amazon ECR; `login.microsoftonline.com` for Azure |
+| The hosts that serve their layers | `production.cloudflare.docker.com` for Docker Hub; `pkg-containers.githubusercontent.com` for GitHub; `prod-<region>-starport-layer-bucket.s3.<region>.amazonaws.com` for Amazon ECR; `*.blob.core.windows.net` for Azure |
+| `mirror.gcr.io` and `ghcr.io`, or your mirrors | Trivy's databases |
+| S3 | Reports, unless they go to a directory |
+| Your platform's credential endpoint | Only if the worker's role comes from one |
+
+These hosts belong to the registries and can change; check their documentation.
+
+- **By host name:** run an egress proxy that allows these, set `HTTPS_PROXY`,
+  `HTTP_PROXY` and `NO_PROXY` on the worker (with Temporal in `NO_PROXY`), and block
+  every other way out.
+- **By address:** block private ranges except for Temporal, and any registry or mirror of
+  yours, with a Kubernetes network policy or a security group.
+- **Block instance metadata** (`169.254.169.254`) unless the worker's credentials come
+  from it. Prefer a role for the pod or task: EKS Pod Identity uses `169.254.170.23`, ECS
+  `169.254.170.2`, and IRSA only STS.
 
 ### Registry credentials
 
@@ -92,13 +132,15 @@ registry. Give the worker read access only.
 
 ## Where reports go
 
-Each image has one report, replaced by every new scan:
+Each image has one report, named by its digest:
 
 ```
-<location>/<registry>/<repository>/sha256-<digest>.json
+<location>/sha256-<digest>.json
 ```
 
-A `:` in the registry becomes `_`. A reader never sees part of a report.
+An image that is in several registries or repositories shares one report, because its
+content is the same. **The last scan to finish replaces the report**, also when two
+overlap. A reader never sees part of one.
 
 - **S3** suits most deployments: several workers can write to it, and it needs no
   shared volume. Writing needs `s3:PutObject` under the prefix and nothing else (and
@@ -131,6 +173,8 @@ all images, not only the last scan's, which is why this worker keeps one locatio
 - **The worker trusts no payload.** Anyone who can write to the task queue can send
   one. A payload names an image and a time limit; the image is checked here against the
   allowed registries, whatever Seizu checked before.
+- **The allowed registries limit images, not connections.** Limit those with
+  [your network](#network-access).
 - **Users choose images, never commands, registries or locations.** The worker builds
   Trivy's argument list itself and never uses a shell.
 - **Trivy gets a minimal environment:** what it needs to reach and sign in to registries.

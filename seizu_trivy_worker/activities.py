@@ -34,7 +34,7 @@ from temporalio.exceptions import ApplicationError
 from seizu_trivy_worker import process
 from seizu_trivy_worker.images import ImageReference, ImageRefusedError, is_digest, parse_image
 from seizu_trivy_worker.reports import ReportNotSavedError, ReportStore, report_name
-from seizu_trivy_worker.settings import Settings
+from seizu_trivy_worker.settings import Settings, size_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +88,12 @@ _HEARTBEAT_INTERVAL_SECONDS = 30.0
 _TIMEOUT_GRACE_SECONDS = 15
 _MAX_TIMEOUT_SECONDS = 24 * 60 * 60
 _FAILURE_EXCERPT_MAX_CHARS = 2048
+# No image has this platform. Trivy ignores it for the image of one platform, and fails
+# on a multi-platform index, which it would otherwise scan one platform of and report
+# under the index's digest. Cartography matches findings to the image of one platform.
+_NO_PLATFORM = "none/none"
+_INDEX_ERROR = f"no child with platform {_NO_PLATFORM}"
+_SIZE_ERROR = "exceeds maximum allowed size"
 
 
 def _failure_excerpt(output: str) -> str:
@@ -96,9 +102,32 @@ def _failure_excerpt(output: str) -> str:
     return message.strip()[:_FAILURE_EXCERPT_MAX_CHARS] if marker else output.strip()[-_FAILURE_EXCERPT_MAX_CHARS:]
 
 
-def _read_report(path: pathlib.Path) -> tuple[str, dict[str, int]]:
+def _refused(message: str) -> ApplicationError:
+    return ApplicationError(message, type=IMAGE_REFUSED, non_retryable=True)
+
+
+def _failure(exit_code: int, output: str) -> ApplicationError:
+    """The error for a scan Trivy gave up on: refused if it would do so every time."""
+    excerpt = _failure_excerpt(output)
+    if _INDEX_ERROR in excerpt:
+        return _refused(
+            "this is a multi-platform image. Name the image of one platform by its digest, which is what"
+            " cartography attaches findings to"
+        )
+    if _SIZE_ERROR in excerpt:
+        return _refused(f"{excerpt}. The Trivy worker's operator sets the limit in TRIVY_MAX_IMAGE_SIZE")
+    return ApplicationError(f"Trivy exited {exit_code}: {excerpt}", type=SCAN_FAILED)
+
+
+def _read_report(path: pathlib.Path, max_size: str) -> tuple[str, dict[str, int]]:
     """The digest the report is for, and its vulnerabilities by severity."""
     try:
+        size = path.stat().st_size
+        if size > size_bytes(max_size):
+            raise _refused(
+                f"Trivy's report is {size / 10**6:.0f}MB, and the limit is {max_size}. The Trivy worker's operator"
+                " sets it in TRIVY_MAX_REPORT_SIZE"
+            )
         report: Any = json.loads(path.read_bytes())
         repo_digests = report["Metadata"]["RepoDigests"]
         digest = repo_digests[0].rpartition("@")[2]
@@ -144,6 +173,8 @@ class TrivyActivities:
             f"--cache-dir={self._settings.cache_dir}",
             # Straight from the registry, without a container runtime.
             "--image-src=remote",
+            f"--platform={_NO_PLATFORM}",
+            f"--max-image-size={self._settings.max_image_size}",
             "--scanners=vuln",
             "--list-all-pkgs",
             "--offline-scan",
@@ -167,7 +198,7 @@ class TrivyActivities:
             self._settings.allowed_registries.check(image)
         except ImageRefusedError as exc:
             logger.warning("Refused an image: %s", exc)
-            raise ApplicationError(str(exc), type=IMAGE_REFUSED, non_retryable=True) from None
+            raise _refused(str(exc)) from None
         timeout_seconds = min(max(1, scan.timeout_seconds), _MAX_TIMEOUT_SECONDS)
         async with _heartbeats():
             # Also Trivy's temporary directory, so that a stopped scan leaves nothing.
@@ -196,11 +227,12 @@ class TrivyActivities:
             raise ApplicationError(f"Trivy did not finish within {timeout_seconds}s", type=SCAN_FAILED)
         if outcome.exit_code != 0:
             logger.error("Trivy scan failed: %s exit_code=%s", context, outcome.exit_code, extra={"type": "AUDIT"})
-            raise ApplicationError(
-                f"Trivy exited {outcome.exit_code}: {_failure_excerpt(outcome.output_tail)}", type=SCAN_FAILED
-            )
-        digest, vulnerabilities = await asyncio.to_thread(_read_report, output)
-        name = report_name(image, digest)
+            raise _failure(outcome.exit_code, outcome.output_tail)
+        digest, vulnerabilities = await asyncio.to_thread(_read_report, output, self._settings.max_report_size)
+        # The report replaces every other one for its digest, so it must be for this image.
+        if is_digest(image.version) and digest != image.version:
+            raise ApplicationError("Trivy's report is for another digest than the image's", type=SCAN_FAILED)
+        name = report_name(digest)
         try:
             await asyncio.to_thread(self._store.save, name, output)
         except ReportNotSavedError as exc:

@@ -37,9 +37,10 @@ docker run --detach --name "${name}-temporal" --network "$name" --publish 127.0.
   "$temporal" server start-dev --headless --ip 0.0.0.0 >/dev/null
 docker run --detach --name "${name}-worker" --network "$name" \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
-  --tmpfs /tmp --volume /var/cache/trivy --volume /var/lib/trivy/reports \
+  --tmpfs /tmp:size=4g --volume /var/cache/trivy --volume /var/lib/trivy/reports \
   --env TRIVY_ALLOWED_REGISTRIES=public.ecr.aws/docker \
   --env TRIVY_RESULTS_LOCATION=/var/lib/trivy/reports \
+  --env TRIVY_MAX_IMAGE_SIZE=2GB \
   --env TEMPORAL_ADDRESS="${name}-temporal:7233" \
   "$image" >/dev/null
 for _ in $(seq 60); do

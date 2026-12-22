@@ -72,7 +72,41 @@ async def test_a_scan_saves_trivys_report_unchanged(harness):
 async def test_a_tag_is_saved_under_the_digest_it_resolved_to(harness):
     result = await harness.scan(_write(_report()), image="ghcr.io/acme/app:v1")
     assert result.digest == DIGEST
-    assert result.report == f"ghcr.io/acme/app/sha256-{'a' * 64}.json"
+    assert result.report == f"sha256-{'a' * 64}.json"
+
+
+async def test_a_mirrored_image_has_one_report_which_the_last_scan_replaces(harness):
+    await harness.scan(_write(_report(Results=[{"Vulnerabilities": [{"Severity": "HIGH"}]}])))
+    fixed = {"Metadata": {"RepoDigests": [f"ghcr.io/acme/mirror@{DIGEST}"]}, "Results": []}
+    await harness.scan(_write(fixed), image=f"ghcr.io/acme/mirror@{DIGEST}")
+    (saved,) = harness.saved()
+    assert json.loads(saved.read_text()) == fixed
+
+
+async def test_a_report_for_another_digest_is_not_saved(harness):
+    with pytest.raises(ApplicationError, match="another digest"):
+        await harness.scan(_write(_report("sha256:" + "b" * 64)))
+    assert harness.saved() == []
+
+
+@pytest.mark.parametrize(
+    ("message", "reason"),
+    [
+        ("remote error: no child with platform none/none in index ghcr.io/acme/app:v1", "multi-platform"),
+        ("compressed image size 3.42GB exceeds maximum allowed size 2GB", "3.42GB.*TRIVY_MAX_IMAGE_SIZE"),
+    ],
+)
+async def test_an_image_trivy_would_never_scan_is_refused(harness, message, reason):
+    with pytest.raises(ApplicationError, match=reason) as excinfo:
+        await harness.scan(f'printf "FATAL\\tError\\t{message}\\n" >&2; exit 1')
+    assert (excinfo.value.type, excinfo.value.non_retryable) == ("TrivyImageRefused", True)
+
+
+async def test_a_report_over_the_limit_is_refused_unread(harness):
+    with pytest.raises(ApplicationError, match="is 2MB, and the limit is 1MB.*TRIVY_MAX_REPORT_SIZE") as excinfo:
+        await harness.scan('head -c 2000000 /dev/zero >"$out"', max_report_size="1MB")
+    assert excinfo.value.type == "TrivyImageRefused"
+    assert harness.saved() == []
 
 
 async def test_the_command_is_built_here(harness):
@@ -85,6 +119,7 @@ async def test_the_command_is_built_here(harness):
     assert argv[-2:] == ["--", IMAGE]
     # Files in the working directory or the image can't configure it.
     assert {"--config=", "--ignorefile=", "--image-src=remote", "--cache-dir=/c", "--timeout=20s"} <= set(argv)
+    assert {"--platform=none/none", "--max-image-size=10GB"} <= set(argv)
     assert "--db-repository=mirror.example.com/db" in argv
     assert not [flag for flag in argv if flag.startswith("--java-db-repository")]
 

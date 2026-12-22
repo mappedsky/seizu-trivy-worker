@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from seizu_trivy_worker import runtime, worker
-from seizu_trivy_worker.settings import Settings
+from seizu_trivy_worker.settings import Settings, size_bytes
 
 _UNREACHABLE = RuntimeError("Failed client connect: dns error")
 _REQUIRED = {"TRIVY_ALLOWED_REGISTRIES": "ghcr.io", "TRIVY_RESULTS_LOCATION": "/reports"}
@@ -57,6 +57,19 @@ async def test_a_bad_location_stops_startup(monkeypatch):
     monkeypatch.setenv("TRIVY_RESULTS_LOCATION", "gs://reports")
     with pytest.raises(SystemExit, match="TRIVY_RESULTS_LOCATION"):
         await worker._run_worker()
+
+
+@pytest.mark.parametrize("name", ["TRIVY_MAX_IMAGE_SIZE", "TRIVY_MAX_REPORT_SIZE"])
+@pytest.mark.parametrize("value", ["0", "0GB", "10", "10G", "-1GB", "1.5GB", "10GB --server=x"])
+def test_a_bad_size_stops_startup(name, value):
+    with pytest.raises(ValueError, match=name):
+        Settings.from_env({**_REQUIRED, name: value})
+
+
+def test_sizes_use_trivys_units():
+    settings = Settings.from_env({**_REQUIRED, "TRIVY_MAX_IMAGE_SIZE": "2GB"})
+    assert (settings.max_image_size, size_bytes(settings.max_image_size)) == ("2GB", 2_000_000_000)
+    assert settings.max_report_size == "100MB"
 
 
 def test_empty_settings_mean_their_defaults():

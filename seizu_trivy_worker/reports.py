@@ -1,9 +1,11 @@
 """Where reports go: one JSON file for each image, in a directory or an S3 bucket.
 
-The location is this worker's setting, never part of a scan. Each image has one name
-there, so a new scan replaces its last report and the location holds the latest
-report of every image. Cartography reads it that way: it treats the whole location
-as the current state.
+The location is this worker's setting, never part of a scan. An image's name there is
+its digest alone, whichever registry or repository it was scanned in: cartography
+matches reports to images by digest and treats the whole location as the current
+state, so a second report for a digest would keep findings the newer one dropped.
+
+The last scan to finish replaces the report, also when two scans overlap.
 """
 
 import os
@@ -17,8 +19,6 @@ from urllib.parse import urlsplit
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
-
-from seizu_trivy_worker.images import ImageReference
 
 _BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
 _ACCOUNT = re.compile(r"[0-9]{12}")
@@ -38,9 +38,9 @@ class ReportStore(Protocol):
     def __str__(self) -> str: ...
 
 
-def report_name(image: ImageReference, digest: str) -> str:
-    """The report's path below the location. Made only of checked parts."""
-    return f"{image.registry.replace(':', '_')}/{image.repository}/{digest.replace(':', '-')}.json"
+def report_name(digest: str) -> str:
+    """The report's path below the location, for a checked digest."""
+    return f"{digest.replace(':', '-')}.json"
 
 
 class DirectoryStore:

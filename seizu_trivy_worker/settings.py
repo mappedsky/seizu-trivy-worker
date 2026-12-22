@@ -1,9 +1,21 @@
 """The worker's settings, read once from its environment at startup."""
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 from seizu_trivy_worker.images import AllowedRegistries
+
+_SIZE = re.compile(r"([1-9][0-9]*)(MB|GB)")
+_UNIT_BYTES = {"MB": 10**6, "GB": 10**9}
+
+
+def size_bytes(value: str) -> int:
+    """Read a size such as ``500MB`` or ``10GB``, in the units Trivy uses."""
+    match = _SIZE.fullmatch(value)
+    if not match:
+        raise ValueError(f"{value!r} is not a size. Use a whole number of MB or GB, such as 10GB")
+    return int(match[1]) * _UNIT_BYTES[match[2]]
 
 
 @dataclass(frozen=True)
@@ -19,6 +31,9 @@ class Settings:
     # Mirrors of Trivy's databases; empty for Trivy's own.
     db_repository: str = ""
     java_db_repository: str = ""
+    # Larger images and reports are refused.
+    max_image_size: str = "10GB"
+    max_report_size: str = "100MB"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
@@ -34,6 +49,15 @@ class Settings:
         location = read("TRIVY_RESULTS_LOCATION")
         if not location:
             raise ValueError("TRIVY_RESULTS_LOCATION must be set, to s3://bucket/prefix or an absolute path")
+        sizes = {
+            "TRIVY_MAX_IMAGE_SIZE": read("TRIVY_MAX_IMAGE_SIZE", cls.max_image_size),
+            "TRIVY_MAX_REPORT_SIZE": read("TRIVY_MAX_REPORT_SIZE", cls.max_report_size),
+        }
+        for name, size in sizes.items():
+            try:
+                size_bytes(size)
+            except ValueError as exc:
+                raise ValueError(f"{name}: {exc}") from None
         return cls(
             allowed_registries=allowed,
             results_location=location,
@@ -45,4 +69,6 @@ class Settings:
             cache_dir=read("TRIVY_CACHE_DIR", cls.cache_dir),
             db_repository=read("TRIVY_DB_REPOSITORY"),
             java_db_repository=read("TRIVY_JAVA_DB_REPOSITORY"),
+            max_image_size=sizes["TRIVY_MAX_IMAGE_SIZE"],
+            max_report_size=sizes["TRIVY_MAX_REPORT_SIZE"],
         )

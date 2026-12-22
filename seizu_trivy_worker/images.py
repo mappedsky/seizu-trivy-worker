@@ -1,8 +1,11 @@
 """Image references, and which of them this worker may scan.
 
 Scanning an image sends this worker's credentials to the registry it names, and
-connects to whatever host that is. References come from a graph query, so only
-registries the operator listed are ever contacted.
+connects to whatever host that is. References come from a graph query, so only images
+in registries the operator listed are scanned.
+
+This does not limit where Trivy connects: a listed registry names the hosts that sign
+Trivy in and serve layers. Only the network can limit those (README.md).
 """
 
 import re

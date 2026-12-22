@@ -6,7 +6,6 @@ import pytest
 from botocore.exceptions import EndpointConnectionError
 from botocore.stub import ANY, Stubber
 
-from seizu_trivy_worker.images import parse_image
 from seizu_trivy_worker.reports import DirectoryStore, ReportNotSavedError, S3Store, open_store, report_name
 
 DIGEST = "sha256:" + "a" * 64
@@ -24,10 +23,8 @@ def s3() -> Any:
     return boto3.client("s3")
 
 
-def test_an_image_has_one_name_whatever_tag_it_was_scanned_by() -> None:
-    images = ("localhost:5000/a/b:1", f"localhost:5000/a/b@{DIGEST}")
-    names = {report_name(parse_image(image), DIGEST) for image in images}
-    assert names == {f"localhost_5000/a/b/sha256-{'a' * 64}.json"}
+def test_a_report_is_named_by_its_digest() -> None:
+    assert report_name(DIGEST) == f"sha256-{'a' * 64}.json"
 
 
 def test_a_directory_keeps_only_the_latest_complete_report(tmp_path: pathlib.Path, report: pathlib.Path) -> None:
