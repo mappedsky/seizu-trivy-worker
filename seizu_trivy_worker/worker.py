@@ -29,7 +29,7 @@ async def _run_worker() -> None:
         raise SystemExit(f"TRIVY_RESULTS_LOCATION or TRIVY_RESULTS_S3_BUCKET_OWNER: {exc}") from None
     sbom_location = settings.sbom_location or settings.results_location
     try:
-        owner = settings.results_bucket_owner if sbom_location.startswith("s3://") else ""
+        owner = "" if sbom_location.startswith("/") else settings.results_bucket_owner
         sboms = open_store(sbom_location, owner, "SBOM")
     except ValueError as exc:
         raise SystemExit(f"TRIVY_SBOM_LOCATION: {exc}") from None

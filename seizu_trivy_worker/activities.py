@@ -406,6 +406,8 @@ class TrivyActivities:
         )
         await in_thread(_check_size, report, self._settings.max_report_size, "report")
         reported, vulnerabilities = await in_thread(_finish_report, report, sbom, image)
+        # Again, as written for cartography: it can be larger than Trivy's.
+        await in_thread(_check_size, report, self._settings.max_report_size, "report")
         # The report replaces every other one for its digest, so it must be for this image.
         if reported != digest:
             raise ApplicationError("Trivy's report is for another digest than the image's", type=SCAN_FAILED)
@@ -433,8 +435,10 @@ class TrivyActivities:
                 if await in_thread(_read_sbom, sbom) != digest:
                     raise ValueError("it is for another image")
                 return await self._match(run, image, digest, sbom, report, in_thread)
-        except (TimeoutError, ValueError, ApplicationError) as exc:
+        except TimeoutError as exc:
             problem = str(exc) or "it took more than its share of the scan's time"
+        except Exception as exc:  # noqa: BLE001 (whatever is wrong with it, a full scan does without it)
+            problem = str(exc) or type(exc).__name__
         logger.warning("Scanning %s in full, as its saved SBOM is unusable: %s", digest, problem)
         return None
 
@@ -443,9 +447,10 @@ class TrivyActivities:
         name = sbom_name(digest)
         try:
             await self._sbom_calls.run(_SBOM_SAVE_SECONDS, self._sboms.save, name, sbom)
-        except (FileNotSavedError, OSError) as exc:
+        except Exception as exc:  # noqa: BLE001 (the report is saved, so the scan has succeeded)
+            # After a timeout, the call may still finish.
             logger.error(
-                "Could not save an SBOM, so the next scan is a full one: %s name=%s location=%s: %s",
+                "Could not save an SBOM in time, so the next scan may be a full one: %s name=%s location=%s: %s",
                 context,
                 name,
                 self._sboms,

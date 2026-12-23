@@ -118,6 +118,16 @@ async def test_sboms_go_beside_the_reports_unless_they_have_a_location(monkeypat
     assert "results=s3://reports/trivy sboms=/sboms " in message
 
 
+@pytest.mark.parametrize("location", ["s3://sboms/a", "S3://sboms/a"])
+async def test_the_bucket_of_sboms_must_have_the_same_owner(monkeypatch, location):
+    opened = []
+    real = worker.open_store
+    monkeypatch.setattr(worker, "open_store", lambda *args: opened.append(args) or real(*args))
+    s3 = {"TRIVY_RESULTS_LOCATION": "s3://reports/trivy", "TRIVY_RESULTS_S3_BUCKET_OWNER": "123456789012"}
+    await _locations(monkeypatch, TRIVY_SBOM_LOCATION=location, **s3)
+    assert opened[1][:2] == (location, "123456789012")
+
+
 async def test_a_bad_sbom_location_stops_startup(monkeypatch):
     with pytest.raises(SystemExit, match="TRIVY_SBOM_LOCATION"):
         await _locations(monkeypatch, TRIVY_SBOM_LOCATION="gs://sboms")

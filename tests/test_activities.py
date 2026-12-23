@@ -337,6 +337,30 @@ async def test_a_deeply_nested_sbom_leads_to_a_full_scan(harness):
     assert (result.status, result.from_sbom) == ("completed", False)
 
 
+async def test_no_trouble_with_the_store_of_sboms_fails_a_scan(harness, monkeypatch):
+    # Such as an error of a library below boto3, or a thread that cannot be started.
+    def broken(*args):
+        raise RuntimeError("unexpected")
+
+    real = DirectoryStore.save
+    monkeypatch.setattr(DirectoryStore, "load", broken)
+    monkeypatch.setattr(
+        DirectoryStore, "save", lambda self, name, path: (broken if name.endswith(".cdx") else real)(self, name, path)
+    )
+    result = await harness.scan(_write(_report()), use_sbom=True)
+    assert (result.status, result.from_sbom, result.sbom_saved) == ("completed", False, False)
+    assert harness.saved()
+
+
+async def test_a_report_over_the_limit_once_rewritten_is_refused(harness):
+    # Two bytes for each character as Trivy writes it, and six as JSON escapes.
+    report = json.dumps(_report(Title="é" * 300_000), ensure_ascii=False)
+    with pytest.raises(ApplicationError, match="is 2MB, and the limit is 1MB") as excinfo:
+        await harness.scan(f"cat >\"$out\" <<'EOF'\n{report}\nEOF", max_report_size="1MB")
+    assert excinfo.value.type == "TrivyImageRefused"
+    assert harness.saved() == []
+
+
 async def test_the_report_is_saved_when_the_sbom_cannot_be(harness):
     harness.sboms.write_text("a file, not a directory")
     result = await harness.scan(_write(_report()))
