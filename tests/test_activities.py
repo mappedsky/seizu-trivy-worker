@@ -25,10 +25,24 @@ class Harness:
     def __init__(self, root: pathlib.Path) -> None:
         self.root = root
         self.reports = root / "reports"
+        self.sboms = root / "sboms"
 
-    async def scan(self, body: str, image: str = IMAGE, timeout: int = 20, **settings: str):
+    async def scan(
+        self,
+        body: str,
+        image: str = IMAGE,
+        timeout: int = 20,
+        *,
+        packages: str = "",
+        use_sbom: bool = False,
+        **settings: str,
+    ):
+        """Scan with a stub: ``packages`` for `trivy image`, ``body`` for `trivy sbom`."""
         stub = self.root / "trivy-stub"
-        stub.write_text(f"#!/bin/sh\n{_FIND_OUTPUT}\n{body}\n")
+        stub.write_text(
+            f"#!/bin/sh\n{_FIND_OUTPUT}\necho $1 >>{self.root}/commands\n"
+            f'if [ "$1" = image ]; then\n{packages or _write(_sbom())}\nelse\n{body or ":"}\nfi\n'
+        )
         stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
         config = Settings(
             allowed_registries=AllowedRegistries.parse("ghcr.io/acme"),
@@ -36,10 +50,17 @@ class Harness:
             trivy_bin=str(stub),
             **{"cache_dir": str(self.root / "cache"), **settings},
         )
-        activities = TrivyActivities(config, DirectoryStore(str(self.reports)))
+        activities = TrivyActivities(config, DirectoryStore(str(self.reports)), DirectoryStore(str(self.sboms), "SBOM"))
         return await ActivityEnvironment().run(
-            activities.scan_image, TrivyImageScanInput(image=image, timeout_seconds=timeout)
+            activities.scan_image, TrivyImageScanInput(image=image, timeout_seconds=timeout, use_sbom=use_sbom)
         )
+
+    def commands(self) -> list[str]:
+        """Trivy's commands since the last call."""
+        log = self.root / "commands"
+        commands = log.read_text().split() if log.exists() else []
+        log.unlink(missing_ok=True)
+        return commands
 
     def saved(self) -> list[pathlib.Path]:
         return [path for path in self.reports.rglob("*") if path.is_file()]
@@ -54,15 +75,31 @@ def _write(report: object) -> str:
     return f"cat >\"$out\" <<'EOF'\n{json.dumps(report)}\nEOF"
 
 
+def _sbom(digest: str = DIGEST) -> dict[str, object]:
+    properties = [{"name": "aquasecurity:trivy:RepoDigest", "value": f"ghcr.io/acme/app@{digest}"}]
+    return {"bomFormat": "CycloneDX", "metadata": {"component": {"properties": properties}}}
+
+
 def _report(digest: str = DIGEST, **extra: object) -> dict[str, object]:
     return {"Metadata": {"RepoDigests": [f"ghcr.io/acme/app@{digest}"]}, **extra}
 
 
-async def test_a_scan_saves_trivys_report_unchanged(harness):
+async def test_a_full_scan_saves_the_sbom_and_a_report_that_reads_as_the_images(harness):
+    found = [{"Severity": "HIGH"}, {"Severity": "LOW"}]
+    # As `trivy sbom` writes it, with the path of the SBOM.
+    body = f"""for a in "$@"; do last="$a"; done; cat >"$out" <<EOF
+{{"ArtifactName": "$last", "ArtifactType": "cyclonedx", "Metadata": {json.dumps(_report()["Metadata"])},
+ "Results": [{{"Target": "$last (alpine 3.18)", "Vulnerabilities": {json.dumps(found)}}}, {{"Vulnerabilities": null}}]}}
+EOF"""
+    result = await harness.scan(body)
     report = _report(
-        Results=[{"Vulnerabilities": [{"Severity": "HIGH"}, {"Severity": "LOW"}]}, {"Vulnerabilities": None}]
+        ArtifactName=IMAGE,
+        ArtifactType="container_image",
+        Results=[{"Target": f"{IMAGE} (alpine 3.18)", "Vulnerabilities": found}, {"Vulnerabilities": None}],
     )
-    result = await harness.scan(_write(report))
+    assert harness.commands() == ["image", "sbom"]
+    assert result.from_sbom is False
+    assert json.loads((harness.sboms / f"sha256-{'a' * 64}.cdx").read_text()) == _sbom()
     assert (result.status, result.image, result.digest) == ("completed", IMAGE, DIGEST)
     assert result.vulnerabilities == {"HIGH": 1, "LOW": 1}
     (saved,) = harness.saved()
@@ -81,7 +118,7 @@ async def test_a_mirrored_image_has_one_report_which_the_last_scan_replaces(harn
     fixed = {"Metadata": {"RepoDigests": [f"ghcr.io/acme/mirror@{DIGEST}"]}, "Results": []}
     await harness.scan(_write(fixed), image=f"ghcr.io/acme/mirror@{DIGEST}")
     (saved,) = harness.saved()
-    assert json.loads(saved.read_text()) == fixed
+    assert json.loads(saved.read_text())["Metadata"] == fixed["Metadata"]
 
 
 async def test_a_report_for_another_digest_is_not_saved(harness):
@@ -99,7 +136,7 @@ async def test_a_report_for_another_digest_is_not_saved(harness):
 )
 async def test_an_image_trivy_would_never_scan_is_refused(harness, message, reason):
     with pytest.raises(ApplicationError, match=reason) as excinfo:
-        await harness.scan(f'printf "FATAL\\tError\\t{message}\\n" >&2; exit 1')
+        await harness.scan("", packages=f'printf "FATAL\\tError\\t{message}\\n" >&2; exit 1')
     assert (excinfo.value.type, excinfo.value.non_retryable) == ("TrivyImageRefused", True)
 
 
@@ -112,8 +149,16 @@ async def test_a_report_over_the_limit_is_refused_unread(harness):
 
 async def test_the_command_is_built_here(harness):
     log = harness.root / "argv"
-    await harness.scan(f'printf "%s\\n" "$@" >{log}; {_write(_report())}', db_repository="mirror.example.com/db")
-    argv = log.read_text().splitlines()
+    save = f'printf "%s\\n" "$@" >{log}.$1'
+    await harness.scan(
+        f"{save}; {_write(_report())}", packages=f"{save}; {_write(_sbom())}", db_repository="mirror.example.com/db"
+    )
+    argv = (harness.root / "argv.sbom").read_text().splitlines()
+    assert argv[0] == "sbom"
+    assert argv[-1].endswith("/image.cdx")
+    assert {"--config=", "--ignorefile=", "--scanners=vuln", "--list-all-pkgs", "--format=json"} <= set(argv)
+    assert "--db-repository=mirror.example.com/db" in argv
+    argv = (harness.root / "argv.image").read_text().splitlines()
     assert argv[0] == "image"
     assert argv[-2:] == ["--", IMAGE]
     # Files in the working directory or the image can't configure it.
@@ -126,7 +171,7 @@ async def test_the_command_is_built_here(harness):
 async def _options(harness: Harness, name: str, **scan: str) -> list[str]:
     """The values a scan gives one of Trivy's options."""
     log = harness.root / "argv"
-    await harness.scan(f'printf "%s\\n" "$@" >{log}; {_write(_report())}', **scan)
+    await harness.scan(_write(_report()), packages=f'printf "%s\\n" "$@" >{log}; {_write(_sbom())}', **scan)
     return [line.partition("=")[2] for line in log.read_text().splitlines() if line.startswith(f"--{name}=")]
 
 
@@ -152,9 +197,9 @@ async def test_a_tag_is_always_measured(harness):
 
 async def test_an_image_that_was_not_accepted_is_measured_again(harness):
     with pytest.raises(ApplicationError):
-        await harness.scan("exit 1")
-    with pytest.raises(ApplicationError):
-        await harness.scan(_write(_report("sha256:" + "b" * 64)))
+        await harness.scan("", packages="exit 1")
+    with pytest.raises(ApplicationError, match="another digest"):
+        await harness.scan("", packages=_write(_sbom("sha256:" + "b" * 64)))
     assert await _options(harness, "max-image-size") == ["10GB"]
 
 
@@ -168,7 +213,7 @@ async def test_a_scan_needs_no_record_of_the_size(harness):
 async def test_a_refused_image_never_starts_trivy(harness, image):
     marker = harness.root / "ran"
     with pytest.raises(ApplicationError) as excinfo:
-        await harness.scan(f"touch {marker}", image=image)
+        await harness.scan("", packages=f"touch {marker}", image=image)
     assert (excinfo.value.type, excinfo.value.non_retryable) == ("TrivyImageRefused", True)
     assert not marker.exists()
 
@@ -210,6 +255,70 @@ async def test_an_unusable_report_is_a_failure_and_is_not_saved(harness, body):
     with pytest.raises(ApplicationError) as excinfo:
         await harness.scan(body)
     assert excinfo.value.type == "TrivyScanFailed"
+    assert harness.saved() == []
+
+
+@pytest.mark.parametrize("packages", ["true", 'echo "{}" >"$out"', 'echo "[]" >"$out"', _write(_sbom("../../escape"))])
+async def test_an_unusable_sbom_is_a_failure_and_is_not_saved(harness, packages):
+    with pytest.raises(ApplicationError) as excinfo:
+        await harness.scan(_write(_report()), packages=packages)
+    assert excinfo.value.type == "TrivyScanFailed"
+    assert not harness.sboms.exists()
+
+
+async def test_a_later_scan_can_use_the_saved_sbom_alone(harness):
+    await harness.scan(_write(_report()))
+    assert harness.commands() == ["image", "sbom"]
+    found = _report(Results=[{"Vulnerabilities": [{"Severity": "CRITICAL"}]}])
+    result = await harness.scan(_write(found), use_sbom=True)
+    assert harness.commands() == ["sbom"]
+    assert (result.from_sbom, result.vulnerabilities) == (True, {"CRITICAL": 1})
+    (saved,) = harness.saved()
+    assert json.loads(saved.read_text())["Results"] == found["Results"]
+
+
+@pytest.mark.parametrize(
+    "content", [None, "", '{"bomFormat": "Cyc', json.dumps(_sbom("sha256:" + "b" * 64)), " " * 1_000_001]
+)
+async def test_without_a_usable_sbom_the_scan_is_full(harness, content):
+    harness.sboms.mkdir()
+    saved = harness.sboms / f"sha256-{'a' * 64}.cdx"
+    if content is not None:
+        saved.write_text(content)
+    result = await harness.scan(_write(_report()), use_sbom=True, max_report_size="1MB")
+    assert harness.commands() == ["image", "sbom"]
+    assert result.from_sbom is False
+    assert json.loads(saved.read_text()) == _sbom()
+
+
+async def test_a_tag_never_uses_an_sbom(harness):
+    await harness.scan(_write(_report()))
+    harness.commands()
+    result = await harness.scan(_write(_report()), image="ghcr.io/acme/app:v1", use_sbom=True)
+    assert (harness.commands(), result.from_sbom) == (["image", "sbom"], False)
+
+
+async def test_a_registry_no_longer_allowed_is_refused_despite_its_sbom(harness):
+    await harness.scan(_write(_report()))
+    harness.commands()
+    with pytest.raises(ApplicationError) as excinfo:
+        await harness.scan(_write(_report()), image=f"quay.io/acme/app@{DIGEST}", use_sbom=True)
+    assert (excinfo.value.type, harness.commands()) == ("TrivyImageRefused", [])
+
+
+async def test_both_steps_share_the_time_limit(harness, monkeypatch):
+    monkeypatch.setattr("seizu_trivy_worker.activities._TIMEOUT_GRACE_SECONDS", 0)
+    started = time.monotonic()
+    with pytest.raises(ApplicationError, match="did not finish within 3s"):
+        await harness.scan("sleep 30", packages=f"sleep 2; {_write(_sbom())}", timeout=3)
+    assert time.monotonic() - started < 6
+
+
+async def test_an_sbom_that_cannot_be_saved_fails_the_scan(harness):
+    harness.sboms.write_text("a file, not a directory")
+    with pytest.raises(ApplicationError, match="its SBOM directory") as excinfo:
+        await harness.scan(_write(_report()))
+    assert excinfo.value.type == "TrivyReportNotSaved"
     assert harness.saved() == []
 
 

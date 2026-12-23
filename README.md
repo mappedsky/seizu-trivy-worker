@@ -8,7 +8,8 @@ workflows: Trivy's released binary, pinned, plus a small
 The `trivy_image_scan` activity and its workflow belong to
 [seizu-trivy-worker-plugin](https://github.com/mappedsky/seizu-trivy-worker-plugin),
 which Seizu's image includes. This image downloads each image straight from its
-registry, without a container runtime, scans it, and writes one JSON report.
+registry, without a container runtime, scans it, and writes one JSON
+report and one SBOM, its list of packages. Later scans can use the SBOM alone.
 
 ## Running it
 
@@ -18,7 +19,7 @@ docker run \
   -e TRIVY_ALLOWED_REGISTRIES=123456789012.dkr.ecr.us-east-1.amazonaws.com,ghcr.io/acme \
   -e TRIVY_RESULTS_LOCATION=s3://acme-security-reports/trivy \
   -v trivy-cache:/var/cache/trivy \
-  ghcr.io/mappedsky/seizu-trivy-worker:0.77.0
+  ghcr.io/mappedsky/seizu-trivy-worker:0.77.0.1
 ```
 
 It makes outbound connections only, to the hosts in [Network access](#network-access).
@@ -41,7 +42,7 @@ It makes outbound connections only, to the hosts in [Network access](#network-ac
 
 | Tag | Published from |
 |---|---|
-| `0.77.0`, `latest` | The `v0.77.0` release |
+| `0.77.0.1`, `latest` | The `v0.77.0.1` release |
 | `edge` | The latest commit on `main` |
 | `sha-<commit>` | Every commit on `main`, and every release |
 
@@ -52,7 +53,7 @@ whenever a new Trivy is out.
 Images carry a signed provenance attestation:
 
 ```bash
-gh attestation verify oci://ghcr.io/mappedsky/seizu-trivy-worker:0.77.0 \
+gh attestation verify oci://ghcr.io/mappedsky/seizu-trivy-worker:0.77.0.1 \
   --repo mappedsky/seizu-trivy-worker
 ```
 
@@ -63,13 +64,14 @@ gh attestation verify oci://ghcr.io/mappedsky/seizu-trivy-worker:0.77.0 \
 | `TRIVY_ALLOWED_REGISTRIES` | required | Comma-separated registries whose images may be scanned, below |
 | `TRIVY_RESULTS_LOCATION` | required | Where reports go: `s3://bucket/prefix` or an absolute path |
 | `TRIVY_RESULTS_S3_BUCKET_OWNER` | none | The AWS account that must own the bucket. S3 refuses the write otherwise |
+| `TRIVY_SBOM_LOCATION` | beside the reports | Where [SBOMs](#scanning-from-an-sbom) are kept: `s3://bucket/prefix` or an absolute path. Its bucket must have the same owner |
 | `TEMPORAL_ADDRESS` | `localhost:7233` | Temporal's frontend |
 | `TEMPORAL_NAMESPACE` | `default` | The namespace Seizu uses |
 | `TRIVY_TASK_QUEUE` | `seizu-trivy` | The task queue to poll. Set the same value on Seizu's web service and Temporal worker |
 | `TRIVY_CACHE_DIR` | `/var/cache/trivy` | Trivy's databases and layer cache |
 | `TRIVY_DB_REPOSITORY`, `TRIVY_JAVA_DB_REPOSITORY` | Trivy's own | Mirrors of Trivy's databases |
 | `TRIVY_MAX_IMAGE_SIZE` | `10GB` | Images larger than this, packed or unpacked, are refused. In whole `MB` or `GB` |
-| `TRIVY_MAX_REPORT_SIZE` | `100MB` | An image with a larger report is refused. This worker and cartography read a report into memory, which takes several times its size |
+| `TRIVY_MAX_REPORT_SIZE` | `100MB` | An image with a larger report or SBOM is refused. This worker and cartography read a report into memory, which takes several times its size |
 | `LOG_LEVEL` | `INFO` | The worker's own log level |
 
 Trivy's other `TRIVY_*` variables have no effect here.
@@ -112,7 +114,7 @@ that would matter, and **allow only the outbound connections it needs**:
 | Their sign-in hosts | `auth.docker.io` for Docker Hub; `api.ecr.<region>.amazonaws.com` and `sts.<region>.amazonaws.com` for Amazon ECR; `login.microsoftonline.com` for Azure |
 | The hosts that serve their layers | `production.cloudflare.docker.com` for Docker Hub; `pkg-containers.githubusercontent.com` for GitHub; `prod-<region>-starport-layer-bucket.s3.<region>.amazonaws.com` for Amazon ECR; `*.blob.core.windows.net` for Azure |
 | `mirror.gcr.io` and `ghcr.io`, or your mirrors | Trivy's databases |
-| S3 | Reports, unless they go to a directory |
+| S3 | Reports and SBOMs, unless they go to a directory |
 | Your platform's credential endpoint | Only if the worker's role comes from one |
 
 These hosts belong to the registries and can change; check their documentation.
@@ -151,8 +153,9 @@ content is the same. **The last scan to finish replaces the report**, also when 
 overlap. A reader never sees part of one.
 
 - **S3** suits most deployments: several workers can write to it, and it needs no
-  shared volume. Writing needs `s3:PutObject` under the prefix and nothing else (and
-  `kms:GenerateDataKey` for a bucket with its own KMS key). Bucket settings such as
+  shared volume. Writing needs `s3:PutObject` under the prefix (and
+  `kms:GenerateDataKey` for a bucket with its own KMS key). SBOMs also need
+  [read access](#scanning-from-an-sbom), and `kms:Decrypt` with such a key. Bucket settings such as
   encryption are yours. Set `TRIVY_RESULTS_S3_BUCKET_OWNER` if you know the account.
 - **A directory** suits one host, or a volume that several pods can mount. It must be
   writable by uid 10001. `/var/lib/trivy/reports` in the image already is.
@@ -162,6 +165,34 @@ what your graph says about vulnerabilities.**
 
 Reports of images you no longer scan stay. Remove them with an S3 lifecycle rule, with
 an expiry well above the time between scans.
+
+### Scanning from an SBOM
+
+A full scan downloads the image, lists its packages in an SBOM, and matches those with
+Trivy's vulnerability database. The SBOM is kept:
+
+```
+<SBOM location>/sha256-<digest>.cdx
+```
+
+When Seizu's records say the last full scan is recent enough, it asks for a scan from the
+SBOM. That finds new vulnerabilities in the same packages, in well under a second and
+**without the registry**, so it needs no layer cache and works in a new container.
+
+- **A full scan is done instead** when the SBOM is missing, damaged or can't be read, and
+  always for an image named by tag. The worker logs why, unless it is only missing.
+- **Packages are as the last full scan listed them.** Seizu asks for a full one again after a
+  week by default, which also picks up packages that a newer Trivy can detect.
+- **On S3, reading needs `s3:GetObject`** under the SBOM location, besides `s3:PutObject`.
+  Without it every scan is a full one. With `s3:ListBucket` too, S3 tells a missing file
+  from a refused one, and the log is quieter.
+- **Whoever can write there can hide vulnerabilities,** as with reports.
+- Cartography ignores SBOMs beside the reports, as it reads only `.json`. A location of
+  their own lets them have their own access and expiry. Keep them longer than the time
+  between full scans.
+
+**A new container still downloads the vulnerability database,** about 150 MB and 2 GB
+unpacked. Let one container scan many images, or keep `/var/cache/trivy`.
 
 ### Loading them with cartography
 
@@ -179,7 +210,7 @@ all images, not only the last scan's, which is why this worker keeps one locatio
 ## Security model
 
 - **The worker trusts no payload.** Anyone who can write to the task queue can send
-  one. A payload names an image and a time limit; the image is checked here against the
+  one. A payload names an image, a time limit and whether an SBOM will do; the image is checked here against the
   allowed registries, whatever Seizu checked before.
 - **The allowed registries limit images, not connections.** Limit those with
   [your network](#network-access).
@@ -188,8 +219,8 @@ all images, not only the last scan's, which is why this worker keeps one locatio
 - **Trivy gets a minimal environment:** what it needs to reach and sign in to registries.
 - **Images are untrusted.** Trivy unpacks them in a temporary directory, ignores
   configuration files, and makes no requests about their contents. It still holds the
-  worker's credentials while it does, so give them read access to images and write
-  access to reports, and nothing more.
+  worker's credentials while it does, so give them read access to images, write
+  access to reports, read and write access to SBOMs, and nothing more.
 - **Nothing of Seizu's is here** but the plugin package: no settings or credentials.
 - **Every input is pinned:** images by digest, Python packages by hash, actions and
   hooks by commit. The image runs as uid 10001. Trivy's telemetry is off.

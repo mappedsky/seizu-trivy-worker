@@ -98,3 +98,26 @@ def test_sizes_use_trivys_units():
 def test_empty_settings_mean_their_defaults():
     settings = Settings.from_env({**_REQUIRED, "TRIVY_TASK_QUEUE": "", "TEMPORAL_ADDRESS": "t:1"})
     assert (settings.task_queue, settings.temporal_address, settings.trivy_bin) == ("seizu-trivy", "t:1", "trivy")
+
+
+async def _locations(monkeypatch, **env: str) -> str:
+    for name, value in {**_REQUIRED, **env}.items():
+        monkeypatch.setenv(name, value)
+    serve = AsyncMock()
+    monkeypatch.setattr(worker.runtime, "serve", serve)
+    await worker._run_worker()
+    return serve.await_args.kwargs["started_message"]
+
+
+async def test_sboms_go_beside_the_reports_unless_they_have_a_location(monkeypatch):
+    assert "results=/reports sboms=/reports " in await _locations(monkeypatch)
+    assert "results=/reports sboms=/sboms " in await _locations(monkeypatch, TRIVY_SBOM_LOCATION="/sboms")
+    # The bucket's owner is only for S3.
+    s3 = {"TRIVY_RESULTS_LOCATION": "s3://reports/trivy", "TRIVY_RESULTS_S3_BUCKET_OWNER": "123456789012"}
+    message = await _locations(monkeypatch, TRIVY_SBOM_LOCATION="/sboms", **s3)
+    assert "results=s3://reports/trivy sboms=/sboms " in message
+
+
+async def test_a_bad_sbom_location_stops_startup(monkeypatch):
+    with pytest.raises(SystemExit, match="TRIVY_SBOM_LOCATION"):
+        await _locations(monkeypatch, TRIVY_SBOM_LOCATION="gs://sboms")

@@ -469,7 +469,7 @@ wheels = [
 
 [[package]]
 name = "seizu-trivy-worker"
-version = "0.77.0"
+version = "0.77.0.1"
 source = { virtual = "." }
 dependencies = [
     { name = "boto3" },

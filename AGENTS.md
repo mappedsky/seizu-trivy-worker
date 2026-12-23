@@ -9,9 +9,9 @@ installs.
 | Path | What it is |
 |---|---|
 | `Dockerfile` | Python, Trivy's released binary, the locked dependencies and the worker |
-| `seizu_trivy_worker/activities.py` | The Temporal activity: checks one image, runs Trivy on it and saves the report |
+| `seizu_trivy_worker/activities.py` | The Temporal activity: checks one image, lists its packages in an SBOM or reads the saved one, matches it and saves the report |
 | `seizu_trivy_worker/images.py` | Reads image references and holds the registry allowlist. **The security boundary** |
-| `seizu_trivy_worker/reports.py` | Where reports go: a directory or S3 |
+| `seizu_trivy_worker/reports.py` | Where reports and SBOMs are kept: a directory or S3 |
 | `seizu_trivy_worker/sizes.py` | Remembers which digests are within the size limit |
 | `seizu_trivy_worker/settings.py`, `worker.py` | Settings, checked at startup, and the entry point |
 | `seizu_trivy_worker/process.py`, `runtime.py` | Running a command, and the Temporal worker. Nothing about Trivy |
@@ -28,7 +28,7 @@ installs.
 - **Registries are HTTPS only.** `require_https` refuses the hosts for which Trivy's registry
   library falls back to HTTP. Compare it with `Registry.Scheme` in go-containerregistry when
   upgrading Trivy, and use it for any new setting that names a registry.
-- **Where reports go is a setting,** never part of a payload, and so is every Trivy
+- **Where reports and SBOMs go is a setting,** never part of a payload, and so is every Trivy
   option. A new one is a constant or a worker variable.
 - **Trivy's environment is `_PASSED_ENV` alone.** Never pass on `TRIVY_*`: each one is
   an option, and `TRIVY_USERNAME` and `TRIVY_PASSWORD` go to every registry.
@@ -37,6 +37,14 @@ installs.
 - **One report for each digest,** wherever the image was scanned, and never readable half
   written. Cartography matches reports by digest and reads the whole location as the
   current state, so a second report would keep findings alive. The last scan to finish wins.
+- **Every report is made from an SBOM,** also in a full scan. `trivy image` and `trivy sbom`
+  name some packages' versions differently, and cartography builds package ids from them, so
+  a graph fed by both would change with each kind of scan. `_finish_report` undoes the places
+  where Trivy names the SBOM's file instead of the image.
+- **An SBOM only saves work.** Any trouble reading one means a full scan, never a failed one.
+  It is used only for an image named by digest, and only if it is whole and names that digest.
+  Its name must not end in `.json`, or cartography reads it.
+- **Check the registry before using an SBOM** too, although the registry is not contacted.
 - **Never report on a multi-platform index.** Asking for a platform it does not have makes
   Trivy fail on one, and `make check` scans a real one. An index names its own platforms, so
   the one asked for is random for each scan. The message decides only between refused and failed.

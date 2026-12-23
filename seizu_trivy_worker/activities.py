@@ -1,12 +1,16 @@
 """The Temporal activity that scans one image.
 
-Security posture: a payload names an image and a time limit, and nothing else is
-taken from it. The image is parsed and checked against the operator's registries
+Security posture: a payload names an image, a time limit and whether a saved SBOM
+will do, and nothing else is taken from it. The image is parsed and checked against the operator's registries
 here, whatever Seizu did before; the command is built here from constants, run from
 an argument list without a shell, and given only the variables it needs.
 
 What Trivy reads is untrusted too. It runs in an empty directory of its own, with its
 configuration files turned off, so nothing it unpacks can configure it.
+
+A full scan has two steps: list the image's packages in an SBOM, then match that with
+the vulnerability database. The SBOM is saved, so a later scan of the same digest can
+be the second step alone, without the registry.
 """
 
 import asyncio
@@ -14,10 +18,12 @@ import collections
 import contextlib
 import json
 import logging
+import math
 import os
 import pathlib
 import secrets
 import tempfile
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -34,7 +40,7 @@ from temporalio.exceptions import ApplicationError
 
 from seizu_trivy_worker import process
 from seizu_trivy_worker.images import ImageReference, ImageRefusedError, is_digest, parse_image
-from seizu_trivy_worker.reports import ReportNotSavedError, ReportStore, report_name
+from seizu_trivy_worker.reports import FileNotSavedError, FileStore, report_name, sbom_name
 from seizu_trivy_worker.settings import Settings, size_bytes
 from seizu_trivy_worker.sizes import CheckedSizes
 
@@ -92,6 +98,8 @@ _MAX_TIMEOUT_SECONDS = 24 * 60 * 60
 _FAILURE_EXCERPT_MAX_CHARS = 2048
 _INDEX_ERROR = "no child with platform "
 _SIZE_ERROR = "exceeds maximum allowed size"
+# Where Trivy's SBOM names the image it is of.
+_SBOM_DIGEST_PROPERTY = "aquasecurity:trivy:RepoDigest"
 
 
 def _no_platform() -> str:
@@ -128,27 +136,55 @@ def _failure(exit_code: int, output: str) -> ApplicationError:
     return ApplicationError(f"Trivy exited {exit_code}: {excerpt}", type=SCAN_FAILED)
 
 
-def _read_report(path: pathlib.Path, max_size: str) -> tuple[str, dict[str, int]]:
-    """The digest the report is for, and its vulnerabilities by severity."""
+def _digest(repo_digest: str) -> str:
+    digest = repo_digest.rpartition("@")[2]
+    if not is_digest(digest):
+        raise ValueError("no digest")
+    return digest
+
+
+def _read_sbom(path: pathlib.Path) -> str:
+    """The digest of the image a whole SBOM of Trivy's describes. Raises ``ValueError`` for any other file."""
+    try:
+        sbom: Any = json.loads(path.read_bytes())
+        properties = sbom["metadata"]["component"]["properties"]
+        if sbom["bomFormat"] != "CycloneDX":
+            raise ValueError("not CycloneDX")
+        return _digest(next(item["value"] for item in properties if item["name"] == _SBOM_DIGEST_PROPERTY))
+    except (OSError, KeyError, TypeError, AttributeError, StopIteration) as exc:
+        raise ValueError(type(exc).__name__) from exc
+
+
+def _check_size(path: pathlib.Path, max_size: str, what: str) -> None:
     try:
         size = path.stat().st_size
-        if size > size_bytes(max_size):
-            raise _refused(
-                f"Trivy's report is {size / 10**6:.0f}MB, and the limit is {max_size}. The Trivy worker's operator"
-                " sets it in TRIVY_MAX_REPORT_SIZE"
-            )
-        report: Any = json.loads(path.read_bytes())
-        repo_digests = report["Metadata"]["RepoDigests"]
-        digest = repo_digests[0].rpartition("@")[2]
-        severities = collections.Counter(
-            str(vulnerability["Severity"])
-            for result in report.get("Results") or []
-            for vulnerability in result.get("Vulnerabilities") or []
+    except OSError as exc:
+        raise ApplicationError(f"Trivy wrote no {what}", type=SCAN_FAILED) from exc
+    if size > size_bytes(max_size):
+        raise _refused(
+            f"Trivy's {what} is {size / 10**6:.0f}MB, and the limit is {max_size}. The Trivy worker's operator"
+            " sets it in TRIVY_MAX_REPORT_SIZE"
         )
+
+
+def _finish_report(path: pathlib.Path, sbom: pathlib.Path, image: ImageReference) -> tuple[str, dict[str, int]]:
+    """Make the report of an SBOM read as one of its image, where Trivy names the SBOM's file.
+
+    Returns the image's digest, and its vulnerabilities by severity.
+    """
+    try:
+        report: Any = json.loads(path.read_bytes())
+        digest = _digest(report["Metadata"]["RepoDigests"][0])
+        severities: collections.Counter[str] = collections.Counter()
+        for result in report.get("Results") or []:
+            severities.update(str(found["Severity"]) for found in result.get("Vulnerabilities") or [])
+            if "Target" in result:
+                result["Target"] = result["Target"].replace(str(sbom), str(image))
+        report["ArtifactName"] = str(image)
+        report["ArtifactType"] = "container_image"
+        path.write_text(json.dumps(report), encoding="utf-8")
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
         raise ApplicationError(f"Trivy wrote no usable report ({type(exc).__name__})", type=SCAN_FAILED) from exc
-    if not is_digest(digest):
-        raise ApplicationError("Trivy's report does not name the image's digest", type=SCAN_FAILED)
     return digest, dict(severities)
 
 
@@ -168,42 +204,70 @@ async def _heartbeats() -> AsyncIterator[None]:
         task.cancel()
 
 
+class _TrivyRun:
+    """Runs one scan's Trivy commands, which share its time limit."""
+
+    def __init__(self, work: pathlib.Path, context: str, deadline: float, timeout_seconds: int) -> None:
+        self._temporary = work / "tmp"
+        self._temporary.mkdir()
+        self._context = context
+        self._deadline = deadline
+        self._timeout_seconds = timeout_seconds
+        self._env = {name: value for name in _PASSED_ENV if (value := os.environ.get(name))}
+
+    def _remaining(self) -> int:
+        return max(1, math.ceil(self._deadline - time.monotonic()))
+
+    @property
+    def timeout(self) -> str:
+        """Trivy's option for the time that is left."""
+        return f"--timeout={self._remaining()}s"
+
+    async def __call__(self, argv: list[str]) -> None:
+        outcome = await process.run(
+            argv,
+            env={**self._env, "TMPDIR": str(self._temporary)},
+            cwd=str(self._temporary),
+            timeout_seconds=self._remaining() + _TIMEOUT_GRACE_SECONDS,
+            label="trivy",
+        )
+        if outcome.timed_out:
+            logger.error("Trivy scan timed out: %s", self._context, extra={"type": "AUDIT"})
+            raise ApplicationError(f"Trivy did not finish within {self._timeout_seconds}s", type=SCAN_FAILED)
+        if outcome.exit_code != 0:
+            logger.error(
+                "Trivy scan failed: %s exit_code=%s", self._context, outcome.exit_code, extra={"type": "AUDIT"}
+            )
+            raise _failure(outcome.exit_code, outcome.output_tail)
+
+
 class TrivyActivities:
-    def __init__(self, settings: Settings, store: ReportStore) -> None:
+    def __init__(self, settings: Settings, reports: FileStore, sboms: FileStore) -> None:
         self._settings = settings
-        self._store = store
+        self._reports = reports
+        self._sboms = sboms
         self._max_image_bytes = size_bytes(settings.max_image_size)
         self._checked_sizes = CheckedSizes(settings.cache_dir)
 
-    def _argv(
-        self, image: ImageReference, output: pathlib.Path, timeout_seconds: int, *, check_size: bool
-    ) -> list[str]:
+    def _argv(self, command: str, output: pathlib.Path, options: list[str], target: str) -> list[str]:
         argv = [
             self._settings.trivy_bin,
-            "image",
+            command,
             "--config=",
             "--ignorefile=",
             f"--cache-dir={self._settings.cache_dir}",
-            # Straight from the registry, without a container runtime.
-            "--image-src=remote",
-            f"--platform={_no_platform()}",
-            "--scanners=vuln",
-            "--list-all-pkgs",
             "--offline-scan",
-            "--format=json",
             f"--output={output}",
-            f"--timeout={timeout_seconds}s",
             "--no-progress",
             "--disable-telemetry",
             "--skip-version-check",
+            *options,
         ]
-        if check_size:
-            argv.append(f"--max-image-size={self._settings.max_image_size}")
         if self._settings.db_repository:
             argv.append(f"--db-repository={self._settings.db_repository}")
         if self._settings.java_db_repository:
             argv.append(f"--java-db-repository={self._settings.java_db_repository}")
-        return [*argv, "--", str(image)]
+        return [*argv, "--", target]
 
     @activity.defn(name=SCAN_IMAGE_ACTIVITY)
     async def scan_image(self, scan: TrivyImageScanInput) -> TrivyImageScanResult:
@@ -225,43 +289,39 @@ class TrivyActivities:
         info = activity.info()
         context = f"image={image} workflow={info.workflow_id} attempt={info.attempt}"
         logger.info("Starting Trivy scan: %s timeout=%ss", context, timeout_seconds, extra={"type": "AUDIT"})
-        temporary = work / "tmp"
-        temporary.mkdir()
-        output = work / "report.json"
-        env = {name: value for name in _PASSED_ENV if (value := os.environ.get(name))}
-        # Only a digest always names the same image. A tag can move to a larger one.
-        pinned = is_digest(image.version)
-        check_size = not (pinned and self._checked_sizes.within(image.version, self._max_image_bytes))
-        outcome = await process.run(
-            self._argv(image, output, timeout_seconds, check_size=check_size),
-            env={**env, "TMPDIR": str(temporary)},
-            cwd=str(temporary),
-            timeout_seconds=timeout_seconds + _TIMEOUT_GRACE_SECONDS,
-            label="trivy",
+        started = time.monotonic()
+        run = _TrivyRun(work, context, started + timeout_seconds, timeout_seconds)
+        sbom = work / "image.cdx"
+        # Only a digest always names the same image. A tag can move to another one.
+        pinned = image.version if is_digest(image.version) else ""
+        from_sbom = bool(scan.use_sbom and pinned) and await asyncio.to_thread(self._load_sbom, pinned, sbom)
+        if from_sbom:
+            digest = pinned
+        else:
+            digest = await self._create_sbom(run, image, pinned, sbom)
+
+        # Also after a full scan: the report of an SBOM names some packages' versions
+        # differently from that of an image, and the graph should see one of the two.
+        report = work / "report.json"
+        await run(
+            self._argv("sbom", report, ["--scanners=vuln", "--list-all-pkgs", "--format=json", run.timeout], str(sbom))
         )
-        if outcome.timed_out:
-            logger.error("Trivy scan timed out: %s", context, extra={"type": "AUDIT"})
-            raise ApplicationError(f"Trivy did not finish within {timeout_seconds}s", type=SCAN_FAILED)
-        if outcome.exit_code != 0:
-            logger.error("Trivy scan failed: %s exit_code=%s", context, outcome.exit_code, extra={"type": "AUDIT"})
-            raise _failure(outcome.exit_code, outcome.output_tail)
-        digest, vulnerabilities = await asyncio.to_thread(_read_report, output, self._settings.max_report_size)
+        await asyncio.to_thread(_check_size, report, self._settings.max_report_size, "report")
+        reported, vulnerabilities = await asyncio.to_thread(_finish_report, report, sbom, image)
         # The report replaces every other one for its digest, so it must be for this image.
-        if pinned and digest != image.version:
+        if reported != digest:
             raise ApplicationError("Trivy's report is for another digest than the image's", type=SCAN_FAILED)
-        if pinned and check_size:
-            self._checked_sizes.add(digest, self._max_image_bytes)
         name = report_name(digest)
-        try:
-            await asyncio.to_thread(self._store.save, name, output)
-        except ReportNotSavedError as exc:
-            logger.exception("Could not save a report: %s report=%s location=%s", context, name, self._store)
-            raise ApplicationError(str(exc), type=REPORT_NOT_SAVED) from exc
+        if not from_sbom:
+            await self._save(self._sboms, sbom_name(digest), sbom, context)
+        await self._save(self._reports, name, report, context)
+        duration = time.monotonic() - started
         logger.info(
-            "Trivy scan completed: %s report=%s duration=%.1fs",
+            "Trivy scan completed: %s report=%s from_sbom=%s duration=%.1fs",
             context,
             name,
-            outcome.duration_seconds,
+            from_sbom,
+            duration,
             extra={"type": "AUDIT"},
         )
         return TrivyImageScanResult(
@@ -270,5 +330,51 @@ class TrivyActivities:
             digest=digest,
             report=name,
             vulnerabilities=vulnerabilities,
-            duration_seconds=round(outcome.duration_seconds, 1),
+            duration_seconds=round(duration, 1),
+            from_sbom=from_sbom,
         )
+
+    def _load_sbom(self, digest: str, target: pathlib.Path) -> bool:
+        """Fetch the image's saved SBOM. False when there is none to use, and a full scan is needed."""
+        if not self._sboms.load(sbom_name(digest), target, size_bytes(self._settings.max_report_size)):
+            return False
+        try:
+            if _read_sbom(target) == digest:
+                return True
+            problem = "it is for another image"
+        except ValueError as exc:
+            problem = str(exc)
+        logger.warning("Scanning %s in full, as its saved SBOM is unusable: %s", digest, problem)
+        return False
+
+    async def _create_sbom(self, run: _TrivyRun, image: ImageReference, pinned: str, sbom: pathlib.Path) -> str:
+        """List the image's packages, from its registry. Returns its digest."""
+        check_size = not (pinned and self._checked_sizes.within(pinned, self._max_image_bytes))
+        options = [
+            # Straight from the registry, without a container runtime.
+            "--image-src=remote",
+            f"--platform={_no_platform()}",
+            "--format=cyclonedx",
+            run.timeout,
+        ]
+        if check_size:
+            options.append(f"--max-image-size={self._settings.max_image_size}")
+        await run(self._argv("image", sbom, options, str(image)))
+        await asyncio.to_thread(_check_size, sbom, self._settings.max_report_size, "SBOM")
+        try:
+            digest = await asyncio.to_thread(_read_sbom, sbom)
+        except ValueError as exc:
+            raise ApplicationError(f"Trivy wrote no usable SBOM ({exc})", type=SCAN_FAILED) from exc
+        if pinned and digest != pinned:
+            raise ApplicationError("Trivy's SBOM is for another digest than the image's", type=SCAN_FAILED)
+        if pinned and check_size:
+            self._checked_sizes.add(digest, self._max_image_bytes)
+        return digest
+
+    @staticmethod
+    async def _save(store: FileStore, name: str, path: pathlib.Path, context: str) -> None:
+        try:
+            await asyncio.to_thread(store.save, name, path)
+        except FileNotSavedError as exc:
+            logger.exception("Could not save a file: %s name=%s location=%s", context, name, store)
+            raise ApplicationError(str(exc), type=REPORT_NOT_SAVED) from exc

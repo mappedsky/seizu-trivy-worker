@@ -9,8 +9,18 @@ import asyncio
 import sys
 import uuid
 
-from seizu_trivy_worker_plugin.payloads import STATUS_COMPLETED_WITH_ERRORS, TrivyScanInput
+from seizu_trivy_worker_plugin.payloads import (
+    FIND_RECENT_SCANS_ACTIVITY,
+    RECORD_SCAN_ACTIVITY,
+    STATUS_COMPLETED_WITH_ERRORS,
+    TrivyImageScanResult,
+    TrivyRecentScansInput,
+    TrivyRecentScansResult,
+    TrivyScanInput,
+    TrivyScanResult,
+)
 from seizu_trivy_worker_plugin.workflows import WORKFLOWS, TrivyImageScanWorkflow
+from temporalio import activity
 from temporalio.client import Client
 from temporalio.worker import Worker
 
@@ -33,23 +43,45 @@ _IMAGES = [
 ]
 
 
+class _Records:
+    """In place of Seizu's database: every completed image has a recent SBOM."""
+
+    def __init__(self) -> None:
+        self.completed: set[str] = set()
+
+    @activity.defn(name=FIND_RECENT_SCANS_ACTIVITY)
+    async def find(self, request: TrivyRecentScansInput) -> TrivyRecentScansResult:
+        return TrivyRecentScansResult(use_sbom=[image for image in request.images if image in self.completed])
+
+    @activity.defn(name=RECORD_SCAN_ACTIVITY)
+    async def record(self, result: TrivyImageScanResult) -> None:
+        self.completed.add(result.image)
+
+
 async def check(client: Client, task_queue: str) -> list[str]:
     """What the worker got wrong; empty when nothing."""
     seizu_queue = f"seizu-{uuid.uuid4()}"
-    async with Worker(client, task_queue=seizu_queue, workflows=WORKFLOWS):
-        result = await client.execute_workflow(
+    records = _Records()
+
+    async def scan(images: list[str]) -> TrivyScanResult:
+        return await client.execute_workflow(
             TrivyImageScanWorkflow.run,
             TrivyScanInput(
                 scheduled_query_id="check",
-                images=_IMAGES,
+                images=images,
                 activity_task_queue=task_queue,
                 scan_timeout_seconds=120,
                 queue_wait_seconds=30,
                 retry_attempts=1,
+                full_scan_after_seconds=3600,
             ),
             id=f"check-{uuid.uuid4()}",
             task_queue=seizu_queue,
         )
+
+    async with Worker(client, task_queue=seizu_queue, workflows=WORKFLOWS, activities=[records.find, records.record]):
+        result = await scan(_IMAGES)
+        (again,) = (await scan([IMAGE])).images
     by_name = {image.image: image for image in result.images}
     missing, other, lookalike, option, index, scanned = (by_name[image] for image in _IMAGES)
     checks = {
@@ -62,12 +94,15 @@ async def check(client: Client, task_queue: str) -> list[str]:
         "refuses a multi-platform index": (index.status, "multi-platform" in index.error) == ("refused", True),
         "scans an image after failures": scanned.status == "completed",
         "names the image's digest and report": (scanned.digest, scanned.report) == (DIGEST, REPORT),
+        "scans it in full the first time": not scanned.from_sbom,
+        "scans it again from its SBOM": (again.status, again.from_sbom) == ("completed", True),
+        "finds the same from the SBOM": again.vulnerabilities == scanned.vulnerabilities,
     }
     for name, passed in checks.items():
         print("ok  " if passed else "FAIL", name)
     failures = [name for name, passed in checks.items() if not passed]
     if failures:
-        print(result)
+        print(result, again)
     return failures
 
 

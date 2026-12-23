@@ -23,6 +23,8 @@ class Settings:
     allowed_registries: AllowedRegistries
     results_location: str
     results_bucket_owner: str = ""
+    # Where SBOMs are kept; empty for beside the reports.
+    sbom_location: str = ""
     temporal_address: str = "localhost:7233"
     temporal_namespace: str = "default"
     task_queue: str = "seizu-trivy"
@@ -31,7 +33,7 @@ class Settings:
     # Mirrors of Trivy's databases; empty for Trivy's own.
     db_repository: str = ""
     java_db_repository: str = ""
-    # Larger images and reports are refused.
+    # Larger images, reports and SBOMs are refused.
     max_image_size: str = "10GB"
     max_report_size: str = "100MB"
 
@@ -69,6 +71,7 @@ class Settings:
             allowed_registries=allowed,
             results_location=location,
             results_bucket_owner=read("TRIVY_RESULTS_S3_BUCKET_OWNER"),
+            sbom_location=read("TRIVY_SBOM_LOCATION"),
             temporal_address=read("TEMPORAL_ADDRESS", cls.temporal_address),
             temporal_namespace=read("TEMPORAL_NAMESPACE", cls.temporal_namespace),
             task_queue=read("TRIVY_TASK_QUEUE", cls.task_queue),
