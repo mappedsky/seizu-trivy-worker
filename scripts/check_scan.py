@@ -8,9 +8,24 @@ import argparse
 import asyncio
 import sys
 import uuid
+from collections.abc import Callable
+from dataclasses import replace
+from typing import Any
 
-from seizu_trivy_worker_plugin.payloads import STATUS_COMPLETED_WITH_ERRORS, TrivyScanInput
+from seizu_trivy_worker_plugin.payloads import (
+    DELETE_OLD_RECORDS_ACTIVITY,
+    FIND_RECENT_SCANS_ACTIVITY,
+    IMAGE_SKIPPED,
+    RECORD_SCAN_ACTIVITY,
+    STATUS_COMPLETED_WITH_ERRORS,
+    TrivyImageScanResult,
+    TrivyRecentScansInput,
+    TrivyRecentScansResult,
+    TrivyScanInput,
+    TrivyScanResult,
+)
 from seizu_trivy_worker_plugin.workflows import WORKFLOWS, TrivyImageScanWorkflow
+from temporalio import activity
 from temporalio.client import Client
 from temporalio.worker import Worker
 
@@ -33,23 +48,60 @@ _IMAGES = [
 ]
 
 
+class _Records:
+    """In place of Seizu's database: a digest that was completed is recent, and has an SBOM."""
+
+    def __init__(self) -> None:
+        self.completed: dict[str, TrivyImageScanResult] = {}
+
+    @activity.defn(name=FIND_RECENT_SCANS_ACTIVITY)
+    async def find(self, request: TrivyRecentScansInput) -> TrivyRecentScansResult:
+        known = [image for image in request.images if image.rpartition("@")[2] in self.completed]
+        if not request.max_age_seconds:
+            return TrivyRecentScansResult(use_sbom=known)
+        return TrivyRecentScansResult(
+            skipped=[
+                replace(self.completed[image.rpartition("@")[2]], image=image, status=IMAGE_SKIPPED) for image in known
+            ]
+        )
+
+    @activity.defn(name=RECORD_SCAN_ACTIVITY)
+    async def record(self, result: TrivyImageScanResult) -> None:
+        self.completed[result.digest] = result
+
+    @activity.defn(name=DELETE_OLD_RECORDS_ACTIVITY)
+    async def delete(self) -> None:
+        pass
+
+
 async def check(client: Client, task_queue: str) -> list[str]:
     """What the worker got wrong; empty when nothing."""
     seizu_queue = f"seizu-{uuid.uuid4()}"
-    async with Worker(client, task_queue=seizu_queue, workflows=WORKFLOWS):
-        result = await client.execute_workflow(
+    records = _Records()
+
+    async def scan(images: list[str], rescan_after_seconds: int = 0) -> TrivyScanResult:
+        return await client.execute_workflow(
             TrivyImageScanWorkflow.run,
             TrivyScanInput(
                 scheduled_query_id="check",
-                images=_IMAGES,
+                images=images,
                 activity_task_queue=task_queue,
                 scan_timeout_seconds=120,
                 queue_wait_seconds=30,
                 retry_attempts=1,
+                full_scan_after_seconds=3600,
+                rescan_after_seconds=rescan_after_seconds,
             ),
             id=f"check-{uuid.uuid4()}",
             task_queue=seizu_queue,
         )
+
+    activities: list[Callable[..., Any]] = [records.find, records.record, records.delete]
+    async with Worker(client, task_queue=seizu_queue, workflows=WORKFLOWS, activities=activities):
+        result = await scan(_IMAGES)
+        (again,) = (await scan([IMAGE])).images
+        # The same digest, in a registry that is not allowed.
+        recent = {image.image: image for image in (await scan([IMAGE, _IMAGES[1]], 3600)).images}
     by_name = {image.image: image for image in result.images}
     missing, other, lookalike, option, index, scanned = (by_name[image] for image in _IMAGES)
     checks = {
@@ -62,12 +114,21 @@ async def check(client: Client, task_queue: str) -> list[str]:
         "refuses a multi-platform index": (index.status, "multi-platform" in index.error) == ("refused", True),
         "scans an image after failures": scanned.status == "completed",
         "names the image's digest and report": (scanned.digest, scanned.report) == (DIGEST, REPORT),
+        "scans it in full the first time": not scanned.from_sbom,
+        "scans it again from its SBOM": (again.status, again.from_sbom) == ("completed", True),
+        "skips it while its scan is recent": recent[IMAGE].status == "skipped",
+        "shows no findings for a registry that is not allowed": (
+            recent[_IMAGES[1]].status,
+            recent[_IMAGES[1]].vulnerabilities,
+        )
+        == ("refused", {}),
+        "finds the same from the SBOM": again.vulnerabilities == scanned.vulnerabilities,
     }
     for name, passed in checks.items():
         print("ok  " if passed else "FAIL", name)
     failures = [name for name, passed in checks.items() if not passed]
     if failures:
-        print(result)
+        print(result, again)
     return failures
 
 

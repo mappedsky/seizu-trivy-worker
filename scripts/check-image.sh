@@ -62,12 +62,20 @@ if ! uv run --project "$root" --frozen --no-sync python \
   exit 1
 fi
 
-echo "== saved one complete report"
+echo "== saved one complete report and SBOM"
 docker exec "${name}-worker" python -c '
 import json, pathlib
-(report,) = (path for path in pathlib.Path("/var/lib/trivy/reports").rglob("*") if path.is_file())
-assert report.suffix == ".json", report
-assert json.loads(report.read_text())["Metadata"]["RepoDigests"]
+report, sbom = sorted(
+    (path for path in pathlib.Path("/var/lib/trivy/reports").rglob("*") if path.is_file()),
+    key=lambda path: path.suffix != ".json",
+)
+assert (report.suffix, sbom.suffix, report.stem) == (".json", ".cdx", sbom.stem), (report, sbom)
+content = json.loads(report.read_text())
+assert content["Metadata"]["RepoDigests"]
+# As a scan of the image itself writes it, without the path of the SBOM.
+assert content["ArtifactType"] == "container_image"
+assert "image.cdx" not in report.read_text()
+assert json.loads(sbom.read_text())["bomFormat"] == "CycloneDX"
 # So that the next scan does not download its layers again.
 assert (pathlib.Path("/var/cache/trivy/seizu-checked-sizes") / report.stem).is_file()
 '
