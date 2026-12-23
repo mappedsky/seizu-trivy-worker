@@ -11,7 +11,7 @@ requires-python = ">=3.14,<3.15"
 # The plugin holds the payloads.
 dependencies = [
     "boto3>=1.44.6",
-    "seizu-trivy-worker-plugin==0.1.0",
+    "seizu-trivy-worker-plugin==0.2.0",
     "temporalio>=1.28.0",
 ]
 
