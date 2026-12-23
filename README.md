@@ -179,8 +179,11 @@ When Seizu's records say the last full scan is recent enough, it asks for a scan
 SBOM. That finds new vulnerabilities in the same packages, in well under a second and
 **without the registry**, so it needs no layer cache and works in a new container.
 
-- **A full scan is done instead** when the SBOM is missing, damaged or can't be read, and
-  always for an image named by tag. The worker logs why, unless it is only missing.
+- **A full scan is done instead** when the SBOM is missing, damaged, rejected by Trivy or
+  can't be read, and always for an image named by tag. The worker logs why, unless it is
+  only missing.
+- **The report doesn't depend on the SBOM's location.** If the SBOM can't be saved, the
+  worker logs an error and the next scan is a full one.
 - **Packages are as the last full scan listed them.** Seizu asks for a full one again after a
   week by default, which also picks up packages that a newer Trivy can detect.
 - **On S3, reading needs `s3:GetObject`** under the SBOM location, besides `s3:PutObject`.
@@ -211,7 +214,8 @@ all images, not only the last scan's, which is why this worker keeps one locatio
 
 - **The worker trusts no payload.** Anyone who can write to the task queue can send
   one. A payload names an image, a time limit and whether an SBOM will do; the image is checked here against the
-  allowed registries, whatever Seizu checked before.
+  allowed registries, whatever Seizu checked before. Seizu also asks it before showing the
+  findings of an earlier scan, so an image it would refuse shows none.
 - **The allowed registries limit images, not connections.** Limit those with
   [your network](#network-access).
 - **Users choose images, never commands, registries or locations.** The worker builds

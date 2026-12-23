@@ -9,7 +9,7 @@ installs.
 | Path | What it is |
 |---|---|
 | `Dockerfile` | Python, Trivy's released binary, the locked dependencies and the worker |
-| `seizu_trivy_worker/activities.py` | The Temporal activity: checks one image, lists its packages in an SBOM or reads the saved one, matches it and saves the report |
+| `seizu_trivy_worker/activities.py` | The Temporal activities: scanning checks one image, lists its packages in an SBOM or reads the saved one, matches it and saves the report; authorizing only checks images |
 | `seizu_trivy_worker/images.py` | Reads image references and holds the registry allowlist. **The security boundary** |
 | `seizu_trivy_worker/reports.py` | Where reports and SBOMs are kept: a directory or S3 |
 | `seizu_trivy_worker/sizes.py` | Remembers which digests are within the size limit |
@@ -41,7 +41,8 @@ installs.
   name some packages' versions differently, and cartography builds package ids from them, so
   a graph fed by both would change with each kind of scan. `_finish_report` undoes the places
   where Trivy names the SBOM's file instead of the image.
-- **An SBOM only saves work.** Any trouble reading one means a full scan, never a failed one.
+- **An SBOM only saves work.** Any trouble reading one, Trivy's included, means a full scan, and
+  trouble saving one is only logged, after the report is saved. Bound every wait for its store.
   It is used only for an image named by digest, and only if it is whole and names that digest.
   Its name must not end in `.json`, or cartography reads it.
 - **Check the registry before using an SBOM** too, although the registry is not contacted.

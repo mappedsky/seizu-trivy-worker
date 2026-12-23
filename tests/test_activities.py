@@ -4,14 +4,15 @@ import pathlib
 import stat
 import sys
 import time
+from datetime import datetime
 
 import pytest
-from seizu_trivy_worker_plugin.payloads import TrivyImageScanInput
+from seizu_trivy_worker_plugin.payloads import TrivyAuthorizeImagesInput, TrivyImageScanInput
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import ActivityEnvironment
 
 from seizu_trivy_worker import process
-from seizu_trivy_worker.activities import TrivyActivities
+from seizu_trivy_worker.activities import TrivyActivities, _TrivyRun
 from seizu_trivy_worker.images import AllowedRegistries
 from seizu_trivy_worker.reports import DirectoryStore
 from seizu_trivy_worker.settings import Settings
@@ -98,7 +99,8 @@ EOF"""
         Results=[{"Target": f"{IMAGE} (alpine 3.18)", "Vulnerabilities": found}, {"Vulnerabilities": None}],
     )
     assert harness.commands() == ["image", "sbom"]
-    assert result.from_sbom is False
+    assert (result.from_sbom, result.sbom_saved) == (False, True)
+    assert datetime.fromisoformat(result.scanned_at).tzinfo is not None
     assert json.loads((harness.sboms / f"sha256-{'a' * 64}.cdx").read_text()) == _sbom()
     assert (result.status, result.image, result.digest) == ("completed", IMAGE, DIGEST)
     assert result.vulnerabilities == {"HIGH": 1, "LOW": 1}
@@ -314,12 +316,78 @@ async def test_both_steps_share_the_time_limit(harness, monkeypatch):
     assert time.monotonic() - started < 6
 
 
-async def test_an_sbom_that_cannot_be_saved_fails_the_scan(harness):
+async def test_a_saved_sbom_that_trivy_rejects_leads_to_a_full_scan(harness):
+    await harness.scan(_write(_report()))
+    harness.commands()
+    # Only the saved one, which is under another name.
+    body = f"""for a in "$@"; do last="$a"; done
+case "$last" in */saved.cdx) echo partial >"$out"; printf 'FATAL\\tbad SBOM\\n' >&2; exit 1;; esac
+{_write(_report())}"""
+    result = await harness.scan(body, use_sbom=True)
+    assert harness.commands() == ["sbom", "image", "sbom"]
+    assert (result.status, result.from_sbom, result.sbom_saved) == ("completed", False, True)
+
+
+async def test_a_saved_sbom_that_trivy_hangs_on_leaves_time_for_a_full_scan(harness, monkeypatch):
+    monkeypatch.setattr("seizu_trivy_worker.activities._TIMEOUT_GRACE_SECONDS", 0)
+    await harness.scan(_write(_report()))
+    body = f'for a in "$@"; do last="$a"; done; case "$last" in */saved.cdx) sleep 30;; esac; {_write(_report())}'
+    result = await harness.scan(body, use_sbom=True, timeout=4)
+    assert (result.status, result.from_sbom) == ("completed", False)
+
+
+async def test_a_deeply_nested_sbom_leads_to_a_full_scan(harness):
+    harness.sboms.mkdir()
+    (harness.sboms / f"sha256-{'a' * 64}.cdx").write_text("[" * 500_000)
+    result = await harness.scan(_write(_report()), use_sbom=True)
+    assert (result.status, result.from_sbom) == ("completed", False)
+
+
+async def test_the_report_is_saved_when_the_sbom_cannot_be(harness):
     harness.sboms.write_text("a file, not a directory")
-    with pytest.raises(ApplicationError, match="its SBOM directory") as excinfo:
-        await harness.scan(_write(_report()))
-    assert excinfo.value.type == "TrivyReportNotSaved"
-    assert harness.saved() == []
+    result = await harness.scan(_write(_report()))
+    assert (result.status, result.sbom_saved) == ("completed", False)
+    assert harness.saved() == [harness.reports / result.report]
+
+
+async def test_a_store_of_sboms_that_does_not_answer_is_done_without(harness, monkeypatch):
+    monkeypatch.setattr("seizu_trivy_worker.activities._SBOM_LOAD_SECONDS", 0.2)
+    monkeypatch.setattr("seizu_trivy_worker.activities._SBOM_SAVE_SECONDS", 0.2)
+    # Only the SBOMs' store, whose files end in .cdx.
+    for method in ("load", "save"):
+        real = getattr(DirectoryStore, method)
+
+        def slow(self, name, *args, real=real):
+            if name.endswith(".cdx"):
+                time.sleep(1)
+            return real(self, name, *args)
+
+        monkeypatch.setattr(DirectoryStore, method, slow)
+    result = await harness.scan(_write(_report()), use_sbom=True)
+    assert (result.status, result.from_sbom, result.sbom_saved) == ("completed", False, False)
+    assert harness.saved()
+
+
+async def test_no_command_starts_after_the_time_limit(tmp_path):
+    run = _TrivyRun(tmp_path, "", time.monotonic() - 1, 5)
+    with pytest.raises(ApplicationError, match="did not finish within 5s"):
+        await run(["touch", str(tmp_path / "ran")])
+    assert not (tmp_path / "ran").exists()
+
+
+async def test_images_are_authorized_as_a_scan_would(harness):
+    activities = TrivyActivities(
+        Settings(allowed_registries=AllowedRegistries.parse("ghcr.io/acme"), results_location=str(harness.reports)),
+        DirectoryStore(str(harness.reports)),
+        DirectoryStore(str(harness.sboms)),
+    )
+    refused = [f"quay.io/acme/app@{DIGEST}", f"ghcr.io/other/app@{DIGEST}", f"--server=x@{DIGEST}"]
+    result = await ActivityEnvironment().run(
+        activities.authorize_images, TrivyAuthorizeImagesInput(images=[IMAGE, *refused])
+    )
+    assert result.allowed == [IMAGE]
+    assert list(result.refused) == refused
+    assert "TRIVY_ALLOWED_REGISTRIES" in result.refused[refused[0]]
 
 
 async def test_a_report_that_cannot_be_saved_has_its_own_error(harness):

@@ -73,11 +73,13 @@ class DirectoryStore:
         self._what = what
 
     def load(self, name: str, target: pathlib.Path, max_bytes: int) -> bool:
-        source = self._root / name
         try:
-            if source.stat().st_size > max_bytes:
-                return _not_loaded(name, f"larger than {max_bytes} bytes")
-            shutil.copyfile(source, target)
+            # One open file: a save meanwhile replaces the name, not what is read here.
+            with (self._root / name).open("rb") as source:
+                if os.fstat(source.fileno()).st_size > max_bytes:
+                    return _not_loaded(name, f"larger than {max_bytes} bytes")
+                with target.open("wb") as file:
+                    shutil.copyfileobj(source, file)
         except FileNotFoundError:
             return False
         except OSError as exc:

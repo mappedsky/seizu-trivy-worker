@@ -1,6 +1,6 @@
 """The Temporal activity worker: ``python -m seizu_trivy_worker.worker``.
 
-Registers one activity. The workflow that calls it belongs to
+Registers two activities. The workflow that calls them belongs to
 seizu-trivy-worker-plugin and runs in Seizu's own Temporal worker. README.md lists
 the environment variables.
 """
@@ -33,11 +33,12 @@ async def _run_worker() -> None:
         sboms = open_store(sbom_location, owner, "SBOM")
     except ValueError as exc:
         raise SystemExit(f"TRIVY_SBOM_LOCATION: {exc}") from None
+    trivy = TrivyActivities(settings, reports, sboms)
     await runtime.serve(
         address=settings.temporal_address,
         namespace=settings.temporal_namespace,
         task_queue=settings.task_queue,
-        activities=[TrivyActivities(settings, reports, sboms).scan_image],
+        activities=[trivy.scan_image, trivy.authorize_images],
         max_concurrent_activities=MAX_CONCURRENT_SCANS,
         started_message=(
             f"Trivy worker started: version={__version__} results={reports} sboms={sboms}"
