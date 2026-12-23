@@ -14,7 +14,7 @@ installs.
 | `seizu_trivy_worker/reports.py` | Where reports and SBOMs are kept: a directory or S3 |
 | `seizu_trivy_worker/sizes.py` | Remembers which digests are within the size limit |
 | `seizu_trivy_worker/settings.py`, `worker.py` | Settings, checked at startup, and the entry point |
-| `seizu_trivy_worker/process.py`, `runtime.py` | Running a command, and the Temporal worker. Nothing about Trivy |
+| `seizu_trivy_worker/process.py`, `blocking.py`, `runtime.py` | Running a command, limiting blocking calls, and the Temporal worker. Nothing about Trivy |
 | `scripts/check-image.sh`, `scripts/check_scan.py` | Run the plugin's workflow on a built image, with a real scan |
 
 ## Rules
@@ -42,7 +42,8 @@ installs.
   a graph fed by both would change with each kind of scan. `_finish_report` undoes the places
   where Trivy names the SBOM's file instead of the image.
 - **An SBOM only saves work.** Any trouble reading one, Trivy's included, means a full scan, and
-  trouble saving one is only logged, after the report is saved. Bound every wait for its store.
+  trouble saving one is only logged, after the report is saved. Every wait for its store goes
+  through `BlockingCalls`, and a saved SBOM's read, match and shutdown fit in half the scan's time.
   It is used only for an image named by digest, and only if it is whole and names that digest.
   Its name must not end in `.json`, or cartography reads it.
 - **Check the registry before using an SBOM** too, although the registry is not contacted.
@@ -54,7 +55,7 @@ installs.
   not ignore needs a new activity name there.
 - **The version starts with Trivy's.** `tests/test_image.py` and `make check` check it.
   Our own fixes add a fourth number. The plugin's version is unrelated.
-- **`process.py` and `runtime.py` stay free of Trivy,** so that they can move to a
+- **`process.py`, `blocking.py` and `runtime.py` stay free of Trivy,** so that they can move to a
   library shared with seizu-cartography-worker.
 - **Never a shell.**
 - **Pin everything:** images by digest, packages through `uv.lock`, releases at least

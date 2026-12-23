@@ -43,6 +43,7 @@ from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from seizu_trivy_worker import process
+from seizu_trivy_worker.blocking import BlockingCalls
 from seizu_trivy_worker.images import ImageReference, ImageRefusedError, is_digest, parse_image
 from seizu_trivy_worker.reports import FileNotSavedError, FileStore, report_name, sbom_name
 from seizu_trivy_worker.settings import Settings, size_bytes
@@ -102,6 +103,8 @@ _TIMEOUT_GRACE_SECONDS = 15
 # in the time the workflow allows after the scan's own limit.
 _SBOM_LOAD_SECONDS = 60
 _SBOM_SAVE_SECONDS = 30
+# Reads and writes of SBOMs that may be under way, those given up on included.
+_MAX_SBOM_CALLS = 2
 _MAX_TIMEOUT_SECONDS = 24 * 60 * 60
 _FAILURE_EXCERPT_MAX_CHARS = 2048
 _INDEX_ERROR = "no child with platform "
@@ -213,36 +216,43 @@ async def _heartbeats() -> AsyncIterator[None]:
 
 
 class _TrivyRun:
-    """Runs one scan's Trivy commands, which share its time limit."""
+    """Runs Trivy commands that share a time limit.
 
-    def __init__(self, work: pathlib.Path, context: str, deadline: float, timeout_seconds: int) -> None:
+    Trivy stops itself at ``deadline``, and is stopped ``grace`` seconds later.
+    """
+
+    def __init__(
+        self, work: pathlib.Path, context: str, deadline: float, timeout_seconds: int, grace: float | None = None
+    ) -> None:
         self._temporary = work / "tmp"
         self._temporary.mkdir(exist_ok=True)
         self._context = context
         self._deadline = deadline
         self._timeout_seconds = timeout_seconds
+        self._grace = _TIMEOUT_GRACE_SECONDS if grace is None else grace
         self._env = {name: value for name in _PASSED_ENV if (value := os.environ.get(name))}
 
-    def _remaining(self) -> int:
-        return max(1, math.ceil(self._deadline - time.monotonic()))
+    @property
+    def remaining(self) -> float:
+        return max(0.0, self._deadline - time.monotonic())
 
     @property
     def timeout(self) -> str:
         """Trivy's option for the time that is left."""
-        return f"--timeout={self._remaining()}s"
+        return f"--timeout={max(1, math.ceil(self.remaining))}s"
 
     def _timed_out(self) -> ApplicationError:
         logger.error("Trivy scan timed out: %s", self._context, extra={"type": "AUDIT"})
         return ApplicationError(f"Trivy did not finish within {self._timeout_seconds}s", type=SCAN_FAILED)
 
     async def __call__(self, argv: list[str]) -> None:
-        if time.monotonic() >= self._deadline:
+        if not self.remaining:
             raise self._timed_out()
         outcome = await process.run(
             argv,
             env={**self._env, "TMPDIR": str(self._temporary)},
             cwd=str(self._temporary),
-            timeout_seconds=self._remaining() + _TIMEOUT_GRACE_SECONDS,
+            timeout_seconds=self.remaining + self._grace,
             label="trivy",
         )
         if outcome.timed_out:
@@ -259,6 +269,7 @@ class TrivyActivities:
         self._settings = settings
         self._reports = reports
         self._sboms = sboms
+        self._sbom_calls = BlockingCalls(_MAX_SBOM_CALLS)
         self._max_image_bytes = size_bytes(settings.max_image_size)
         self._checked_sizes = CheckedSizes(settings.cache_dir)
 
@@ -328,9 +339,11 @@ class TrivyActivities:
         pinned = image.version if is_digest(image.version) else ""
         vulnerabilities: dict[str, int] | None = None
         if scan.use_sbom and pinned:
-            # Half the time at most, which leaves the rest for a full scan.
-            limit = max(1, timeout_seconds // 2)
-            run = _TrivyRun(work, context, started + limit, limit)
+            # Reading it, matching it and stopping Trivy take half the time at most,
+            # which leaves the rest for a full scan.
+            half = timeout_seconds / 2
+            limit = max(half / 2, half - process.STOP_SECONDS)
+            run = _TrivyRun(work, context, started + limit, math.ceil(limit), grace=0)
             vulnerabilities = await self._match_saved_sbom(run, image, pinned, work / "saved.cdx", report)
         from_sbom = vulnerabilities is not None
         digest = pinned
@@ -392,16 +405,14 @@ class TrivyActivities:
     ) -> dict[str, int] | None:
         """As ``_match``, from the image's saved SBOM. None when that needs a full scan instead."""
         try:
-            async with asyncio.timeout(_SBOM_LOAD_SECONDS):
-                limit = size_bytes(self._settings.max_report_size)
-                if not await asyncio.to_thread(self._sboms.load, sbom_name(digest), sbom, limit):
-                    return None
+            wait = min(_SBOM_LOAD_SECONDS, run.remaining)
+            limit = size_bytes(self._settings.max_report_size)
+            if not await self._sbom_calls.run(wait, self._sboms.load, sbom_name(digest), sbom, limit):
+                return None
             if await asyncio.to_thread(_read_sbom, sbom) != digest:
                 raise ValueError("it is for another image")
             return await self._match(run, image, digest, sbom, report)
-        except TimeoutError:
-            problem = f"it took over {_SBOM_LOAD_SECONDS}s to read"
-        except (ValueError, ApplicationError) as exc:
+        except (TimeoutError, ValueError, ApplicationError) as exc:
             problem = str(exc)
         logger.warning("Scanning %s in full, as its saved SBOM is unusable: %s", digest, problem)
         return None
@@ -410,16 +421,14 @@ class TrivyActivities:
         """Keep the SBOM for later scans. False, and logged, when it could not be saved in time."""
         name = sbom_name(digest)
         try:
-            async with asyncio.timeout(_SBOM_SAVE_SECONDS):
-                await asyncio.to_thread(self._sboms.save, name, sbom)
+            await self._sbom_calls.run(_SBOM_SAVE_SECONDS, self._sboms.save, name, sbom)
         except (FileNotSavedError, OSError) as exc:
-            problem = str(exc) or f"it took over {_SBOM_SAVE_SECONDS}s"
             logger.error(
                 "Could not save an SBOM, so the next scan is a full one: %s name=%s location=%s: %s",
                 context,
                 name,
                 self._sboms,
-                problem,
+                exc,
             )
             return False
         return True

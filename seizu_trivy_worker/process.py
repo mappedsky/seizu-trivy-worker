@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 _TERMINATE_GRACE_SECONDS = 10.0
 # For reading the last output of a command that was stopped.
 _DRAIN_GRACE_SECONDS = 1.0
+# The longest that stopping a command takes, after its time is up.
+STOP_SECONDS = _TERMINATE_GRACE_SECONDS + _DRAIN_GRACE_SECONDS
 _OUTPUT_TAIL_MAX_BYTES = 16 * 1024
 # Pathologically long unterminated output lines are flushed at this size.
 _LOG_LINE_MAX_BYTES = 8 * 1024

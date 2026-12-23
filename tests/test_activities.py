@@ -368,6 +368,24 @@ async def test_a_store_of_sboms_that_does_not_answer_is_done_without(harness, mo
     assert harness.saved()
 
 
+@pytest.mark.parametrize("hangs", ["read", "trivy"])
+async def test_a_saved_sbom_takes_half_the_time_at_most(harness, monkeypatch, hangs):
+    # In proportion to a limit of a minute: SIGTERM is ignored, so stopping takes all its time.
+    monkeypatch.setattr(process, "_TERMINATE_GRACE_SECONDS", 1.0)
+    monkeypatch.setattr(process, "_DRAIN_GRACE_SECONDS", 0.1)
+    monkeypatch.setattr(process, "STOP_SECONDS", 1.1)
+    await harness.scan(_write(_report()))
+    if hangs == "read":
+        monkeypatch.setattr(DirectoryStore, "load", lambda *args: time.sleep(8))
+    log = harness.root / "full-scan-at"
+    body = f"""for a in "$@"; do last="$a"; done
+case "$last" in */saved.cdx) trap "" TERM; while :; do sleep 0.1; done;; esac; {_write(_report())}"""
+    started = time.time()
+    result = await harness.scan(body, packages=f"date +%s.%N >{log}; {_write(_sbom())}", use_sbom=True, timeout=6)
+    assert (result.status, result.from_sbom) == ("completed", False)
+    assert float(log.read_text()) - started < 3.5
+
+
 async def test_no_command_starts_after_the_time_limit(tmp_path):
     run = _TrivyRun(tmp_path, "", time.monotonic() - 1, 5)
     with pytest.raises(ApplicationError, match="did not finish within 5s"):
