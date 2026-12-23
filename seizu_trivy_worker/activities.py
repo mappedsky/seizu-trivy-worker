@@ -24,7 +24,7 @@ import pathlib
 import secrets
 import tempfile
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -103,7 +103,8 @@ _TIMEOUT_GRACE_SECONDS = 15
 # in the time the workflow allows after the scan's own limit.
 _SBOM_LOAD_SECONDS = 60
 _SBOM_SAVE_SECONDS = 30
-# Reads and writes of SBOMs that may be under way, those given up on included.
+# Calls to the SBOMs' store that may be under way, those given up on included, and the
+# same for parsing.
 _MAX_SBOM_CALLS = 2
 _MAX_TIMEOUT_SECONDS = 24 * 60 * 60
 _FAILURE_EXCERPT_MAX_CHARS = 2048
@@ -270,6 +271,8 @@ class TrivyActivities:
         self._reports = reports
         self._sboms = sboms
         self._sbom_calls = BlockingCalls(_MAX_SBOM_CALLS)
+        # Parsing what a saved SBOM led to, apart from the calls to its store.
+        self._file_calls = BlockingCalls(_MAX_SBOM_CALLS)
         self._max_image_bytes = size_bytes(settings.max_image_size)
         self._checked_sizes = CheckedSizes(settings.cache_dir)
 
@@ -334,24 +337,25 @@ class TrivyActivities:
         context = f"image={image} workflow={info.workflow_id} attempt={info.attempt}"
         logger.info("Starting Trivy scan: %s timeout=%ss", context, timeout_seconds, extra={"type": "AUDIT"})
         started = time.monotonic()
-        report = work / "report.json"
         # Only a digest always names the same image. A tag can move to another one.
         pinned = image.version if is_digest(image.version) else ""
+        # Everything done with a saved SBOM, stopping Trivy included, takes half the time at
+        # most, which leaves the rest for a full scan.
+        limit = timeout_seconds / 2 - process.STOP_SECONDS
         vulnerabilities: dict[str, int] | None = None
-        if scan.use_sbom and pinned:
-            # Reading it, matching it and stopping Trivy take half the time at most,
-            # which leaves the rest for a full scan.
-            half = timeout_seconds / 2
-            limit = max(half / 2, half - process.STOP_SECONDS)
+        if scan.use_sbom and pinned and limit >= 1:
+            # Files of its own, which what is left of it may still write to.
+            report = work / "saved.json"
             run = _TrivyRun(work, context, started + limit, math.ceil(limit), grace=0)
             vulnerabilities = await self._match_saved_sbom(run, image, pinned, work / "saved.cdx", report)
         from_sbom = vulnerabilities is not None
         digest = pinned
         sbom = work / "image.cdx"
         if vulnerabilities is None:
+            report = work / "report.json"
             run = _TrivyRun(work, context, started + timeout_seconds, timeout_seconds)
             digest = await self._create_sbom(run, image, pinned, sbom)
-            vulnerabilities = await self._match(run, image, digest, sbom, report)
+            vulnerabilities = await self._match(run, image, digest, sbom, report, asyncio.to_thread)
         name = report_name(digest)
         try:
             await asyncio.to_thread(self._reports.save, name, report)
@@ -382,38 +386,55 @@ class TrivyActivities:
         )
 
     async def _match(
-        self, run: _TrivyRun, image: ImageReference, digest: str, sbom: pathlib.Path, report: pathlib.Path
+        self,
+        run: _TrivyRun,
+        image: ImageReference,
+        digest: str,
+        sbom: pathlib.Path,
+        report: pathlib.Path,
+        in_thread: Callable[..., Awaitable[Any]],
     ) -> dict[str, int]:
         """Write the image's report from its SBOM. Returns its vulnerabilities by severity.
+
+        ``in_thread`` runs a blocking call with its arguments.
 
         Also for a full scan: the report of an SBOM names some packages' versions differently
         from that of an image, and the graph should see one of the two.
         """
-        report.unlink(missing_ok=True)
         await run(
             self._argv("sbom", report, ["--scanners=vuln", "--list-all-pkgs", "--format=json", run.timeout], str(sbom))
         )
-        await asyncio.to_thread(_check_size, report, self._settings.max_report_size, "report")
-        reported, vulnerabilities = await asyncio.to_thread(_finish_report, report, sbom, image)
+        await in_thread(_check_size, report, self._settings.max_report_size, "report")
+        reported, vulnerabilities = await in_thread(_finish_report, report, sbom, image)
         # The report replaces every other one for its digest, so it must be for this image.
         if reported != digest:
             raise ApplicationError("Trivy's report is for another digest than the image's", type=SCAN_FAILED)
-        return vulnerabilities
+        return dict(vulnerabilities)
 
     async def _match_saved_sbom(
         self, run: _TrivyRun, image: ImageReference, digest: str, sbom: pathlib.Path, report: pathlib.Path
     ) -> dict[str, int] | None:
-        """As ``_match``, from the image's saved SBOM. None when that needs a full scan instead."""
+        """As ``_match``, from the image's saved SBOM. None when that needs a full scan instead.
+
+        Ends by the run's deadline, but for stopping Trivy. A call that is still running then
+        can go on writing to ``sbom`` and ``report``.
+        """
+        max_bytes = size_bytes(self._settings.max_report_size)
+
+        async def in_thread(call: Callable[..., Any], *args: Any) -> Any:
+            return await self._file_calls.run(run.remaining, call, *args)
+
         try:
-            wait = min(_SBOM_LOAD_SECONDS, run.remaining)
-            limit = size_bytes(self._settings.max_report_size)
-            if not await self._sbom_calls.run(wait, self._sboms.load, sbom_name(digest), sbom, limit):
-                return None
-            if await asyncio.to_thread(_read_sbom, sbom) != digest:
-                raise ValueError("it is for another image")
-            return await self._match(run, image, digest, sbom, report)
+            async with asyncio.timeout(run.remaining):
+                if not await self._sbom_calls.run(
+                    _SBOM_LOAD_SECONDS, self._sboms.load, sbom_name(digest), sbom, max_bytes
+                ):
+                    return None
+                if await in_thread(_read_sbom, sbom) != digest:
+                    raise ValueError("it is for another image")
+                return await self._match(run, image, digest, sbom, report, in_thread)
         except (TimeoutError, ValueError, ApplicationError) as exc:
-            problem = str(exc)
+            problem = str(exc) or "it took more than its share of the scan's time"
         logger.warning("Scanning %s in full, as its saved SBOM is unusable: %s", digest, problem)
         return None
 

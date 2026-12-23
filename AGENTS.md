@@ -43,7 +43,8 @@ installs.
   where Trivy names the SBOM's file instead of the image.
 - **An SBOM only saves work.** Any trouble reading one, Trivy's included, means a full scan, and
   trouble saving one is only logged, after the report is saved. Every wait for its store goes
-  through `BlockingCalls`, and a saved SBOM's read, match and shutdown fit in half the scan's time.
+  through `BlockingCalls`, and everything done with a saved SBOM, parsing and stopping Trivy
+  included, fits in half the scan's time and writes only to files of its own.
   It is used only for an image named by digest, and only if it is whole and names that digest.
   Its name must not end in `.json`, or cartography reads it.
 - **Check the registry before using an SBOM** too, although the registry is not contacted.

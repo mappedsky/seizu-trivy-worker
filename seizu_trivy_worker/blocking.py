@@ -31,7 +31,7 @@ class BlockingCalls:
         def target() -> None:
             try:
                 result = call(*args, **kwargs)
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 (raised where it is awaited)
                 self._free.release()
                 future.set_exception(exc)
             else:

@@ -3,6 +3,7 @@ import json
 import pathlib
 import stat
 import sys
+import threading
 import time
 from datetime import datetime
 
@@ -11,6 +12,7 @@ from seizu_trivy_worker_plugin.payloads import TrivyAuthorizeImagesInput, TrivyI
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import ActivityEnvironment
 
+from seizu_trivy_worker import activities as activities_module
 from seizu_trivy_worker import process
 from seizu_trivy_worker.activities import TrivyActivities, _TrivyRun
 from seizu_trivy_worker.images import AllowedRegistries
@@ -32,7 +34,7 @@ class Harness:
         self,
         body: str,
         image: str = IMAGE,
-        timeout: int = 20,
+        timeout: int = 60,
         *,
         packages: str = "",
         use_sbom: bool = False,
@@ -164,7 +166,7 @@ async def test_the_command_is_built_here(harness):
     assert argv[0] == "image"
     assert argv[-2:] == ["--", IMAGE]
     # Files in the working directory or the image can't configure it.
-    assert {"--config=", "--ignorefile=", "--image-src=remote", "--timeout=20s"} <= set(argv)
+    assert {"--config=", "--ignorefile=", "--image-src=remote", "--timeout=60s"} <= set(argv)
     assert {f"--cache-dir={harness.root / 'cache'}", "--max-image-size=10GB"} <= set(argv)
     assert "--db-repository=mirror.example.com/db" in argv
     assert not [flag for flag in argv if flag.startswith("--java-db-repository")]
@@ -328,14 +330,6 @@ case "$last" in */saved.cdx) echo partial >"$out"; printf 'FATAL\\tbad SBOM\\n' 
     assert (result.status, result.from_sbom, result.sbom_saved) == ("completed", False, True)
 
 
-async def test_a_saved_sbom_that_trivy_hangs_on_leaves_time_for_a_full_scan(harness, monkeypatch):
-    monkeypatch.setattr("seizu_trivy_worker.activities._TIMEOUT_GRACE_SECONDS", 0)
-    await harness.scan(_write(_report()))
-    body = f'for a in "$@"; do last="$a"; done; case "$last" in */saved.cdx) sleep 30;; esac; {_write(_report())}'
-    result = await harness.scan(body, use_sbom=True, timeout=4)
-    assert (result.status, result.from_sbom) == ("completed", False)
-
-
 async def test_a_deeply_nested_sbom_leads_to_a_full_scan(harness):
     harness.sboms.mkdir()
     (harness.sboms / f"sha256-{'a' * 64}.cdx").write_text("[" * 500_000)
@@ -368,22 +362,52 @@ async def test_a_store_of_sboms_that_does_not_answer_is_done_without(harness, mo
     assert harness.saved()
 
 
-@pytest.mark.parametrize("hangs", ["read", "trivy"])
+@pytest.mark.parametrize("hangs", ["load", "_read_sbom", "trivy", "_finish_report"])
 async def test_a_saved_sbom_takes_half_the_time_at_most(harness, monkeypatch, hangs):
-    # In proportion to a limit of a minute: SIGTERM is ignored, so stopping takes all its time.
+    # In proportion to a limit of a minute.
     monkeypatch.setattr(process, "_TERMINATE_GRACE_SECONDS", 1.0)
     monkeypatch.setattr(process, "_DRAIN_GRACE_SECONDS", 0.1)
     monkeypatch.setattr(process, "STOP_SECONDS", 1.1)
     await harness.scan(_write(_report()))
-    if hangs == "read":
+    late = threading.Event()
+    if hangs == "load":
         monkeypatch.setattr(DirectoryStore, "load", lambda *args: time.sleep(8))
+    elif hangs != "trivy":
+        real = getattr(activities_module, hangs)
+
+        def slow(path, *args):
+            if path.name.startswith("saved."):
+                time.sleep(3)
+                # Too late, and only to its own file.
+                path.write_text("late")
+                late.set()
+                return ("", {})
+            return real(path, *args)
+
+        monkeypatch.setattr(activities_module, hangs, slow)
     log = harness.root / "full-scan-at"
+    # Ignores SIGTERM, so that stopping it takes all of its time.
+    stuck = 'case "$last" in */saved.cdx) trap "" TERM; while :; do sleep 0.1; done;; esac'
+    full = _report(Results=[{"Vulnerabilities": [{"Severity": "LOW"}]}])
+    # The full scan is still under way when the late call writes.
     body = f"""for a in "$@"; do last="$a"; done
-case "$last" in */saved.cdx) trap "" TERM; while :; do sleep 0.1; done;; esac; {_write(_report())}"""
+{stuck if hangs == "trivy" else ":"}
+case "$last" in */image.cdx) sleep 2;; esac; {_write(full)}"""
     started = time.time()
     result = await harness.scan(body, packages=f"date +%s.%N >{log}; {_write(_sbom())}", use_sbom=True, timeout=6)
-    assert (result.status, result.from_sbom) == ("completed", False)
-    assert float(log.read_text()) - started < 3.5
+    assert (result.status, result.from_sbom, result.vulnerabilities) == ("completed", False, {"LOW": 1})
+    # Half the time, less what stopping Trivy could take when it is not running.
+    assert float(log.read_text()) - started < (3.5 if hangs == "trivy" else 2.6)
+    assert late.is_set() == hangs.startswith("_")
+    (saved,) = harness.saved()
+    assert json.loads(saved.read_text())["Results"] == full["Results"]
+
+
+async def test_a_scan_too_short_to_stop_trivy_twice_is_full_at_once(harness):
+    await harness.scan(_write(_report()))
+    harness.commands()
+    result = await harness.scan(_write(_report()), use_sbom=True, timeout=20)
+    assert (harness.commands(), result.from_sbom) == (["image", "sbom"], False)
 
 
 async def test_no_command_starts_after_the_time_limit(tmp_path):
