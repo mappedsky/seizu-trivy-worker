@@ -40,6 +40,7 @@ from seizu_trivy_worker_plugin.payloads import (
     RESOLVE_IMAGES_ACTIVITY,
     SCAN_FAILED,
     SCAN_IMAGE_ACTIVITY,
+    ScanReason,
     TrivyAuthorizeImagesInput,
     TrivyAuthorizeImagesResult,
     TrivyImageScanInput,
@@ -148,21 +149,24 @@ def _registry_env() -> dict[str, str]:
     return {name: value for name in _PASSED_ENV if (value := os.environ.get(name))}
 
 
-def _refused(message: str) -> ApplicationError:
-    return ApplicationError(message, type=IMAGE_REFUSED, non_retryable=True)
+def _refused(message: str, reason: ScanReason) -> ApplicationError:
+    return ApplicationError(message, reason, type=IMAGE_REFUSED, non_retryable=True)
 
 
-def _failure(exit_code: int, output: str) -> ApplicationError:
+def _failure(exit_code: int, output: str, reason: ScanReason = ScanReason.SCAN_FAILED) -> ApplicationError:
     """The error for a scan Trivy gave up on: refused if it would do so every time."""
     excerpt = _failure_excerpt(output)
     if _INDEX_ERROR in excerpt:
         return _refused(
             "this is a multi-platform image, and this version of Seizu does not choose a platform. Upgrade it, or"
-            " name the image of one platform by its digest"
+            " name the image of one platform by its digest",
+            ScanReason.PLATFORM_NOT_AVAILABLE,
         )
     if _SIZE_ERROR in excerpt:
-        return _refused(f"{excerpt}. The Trivy worker's operator sets the limit in TRIVY_MAX_IMAGE_SIZE")
-    return ApplicationError(f"Trivy exited {exit_code}: {excerpt}", type=SCAN_FAILED)
+        return _refused(
+            f"{excerpt}. The Trivy worker's operator sets the limit in TRIVY_MAX_IMAGE_SIZE", ScanReason.IMAGE_TOO_LARGE
+        )
+    return ApplicationError(f"Trivy exited {exit_code}: {excerpt}", reason, type=SCAN_FAILED)
 
 
 def _digest(repo_digest: str) -> str:
@@ -192,7 +196,8 @@ def _check_size(path: pathlib.Path, max_size: str, what: str) -> None:
     if size > size_bytes(max_size):
         raise _refused(
             f"Trivy's {what} is {size / 10**6:.0f}MB, and the limit is {max_size}. The Trivy worker's operator"
-            " sets it in TRIVY_MAX_REPORT_SIZE"
+            " sets it in TRIVY_MAX_REPORT_SIZE",
+            ScanReason.REPORT_TOO_LARGE,
         )
 
 
@@ -261,7 +266,9 @@ class _TrivyRun:
 
     def _timed_out(self) -> ApplicationError:
         logger.error("Trivy scan timed out: %s", self._context, extra={"type": "AUDIT"})
-        return ApplicationError(f"Trivy did not finish within {self._timeout_seconds}s", type=SCAN_FAILED)
+        return ApplicationError(
+            f"Trivy did not finish within {self._timeout_seconds}s", ScanReason.TIMED_OUT, type=SCAN_FAILED
+        )
 
     async def __call__(self, argv: list[str]) -> None:
         if not self.remaining:
@@ -279,7 +286,9 @@ class _TrivyRun:
             logger.error(
                 "Trivy scan failed: %s exit_code=%s", self._context, outcome.exit_code, extra={"type": "AUDIT"}
             )
-            raise _failure(outcome.exit_code, outcome.output_tail)
+            # Trivy usually stops itself at the deadline, as an error like any other.
+            reason = ScanReason.SCAN_FAILED if self.remaining else ScanReason.TIMED_OUT
+            raise _failure(outcome.exit_code, outcome.output_tail, reason)
 
 
 class TrivyActivities:
@@ -334,6 +343,7 @@ class TrivyActivities:
                 result.allowed.append(name)
             except ImageRefusedError as exc:
                 result.refused[name] = str(exc)
+                result.reasons[name] = exc.reason
         return result
 
     async def _resolve(self, name: str, platform: str) -> TrivyResolvedImage:
@@ -350,7 +360,9 @@ class TrivyActivities:
             chosen = choose(images, wanted, self._settings.default_platform)
         except (ImageRefusedError, LookupFailedError) as exc:
             logger.warning("Could not choose what to scan of %.300s: %s", name, exc)
-            return TrivyResolvedImage(digest=digest, error=str(exc), refused=isinstance(exc, ImageRefusedError))
+            refused = isinstance(exc, ImageRefusedError)
+            reason = exc.reason if isinstance(exc, ImageRefusedError) else ScanReason.LOOKUP_FAILED
+            return TrivyResolvedImage(digest=digest, error=str(exc), refused=refused, reason=reason)
         return TrivyResolvedImage(
             image=str(replace(image, version=chosen.digest)), digest=chosen.digest, platform=str(chosen.platform)
         )
@@ -359,7 +371,9 @@ class TrivyActivities:
     async def resolve_images(self, request: TrivyResolveImagesInput) -> TrivyResolveImagesResult:
         """The image of one platform that each name stands for, by digest, if this worker may scan it."""
         timeout_seconds = min(max(1, request.timeout_seconds), _MAX_TIMEOUT_SECONDS)
-        late = TrivyResolvedImage(error=f"looking up this scan's images took more than {timeout_seconds}s")
+        late = TrivyResolvedImage(
+            error=f"looking up this scan's images took more than {timeout_seconds}s", reason=ScanReason.LOOKUP_FAILED
+        )
         answers = [late] * len(request.images)
         remaining = iter(list(enumerate(zip(request.images, request.platforms, strict=True))))
 
@@ -379,7 +393,7 @@ class TrivyActivities:
         try:
             image = self._authorize(scan.image)
         except ImageRefusedError as exc:
-            raise _refused(str(exc)) from None
+            raise _refused(str(exc), exc.reason) from None
         timeout_seconds = min(max(1, scan.timeout_seconds), _MAX_TIMEOUT_SECONDS)
         async with _heartbeats():
             # Also Trivy's temporary directory, so that a stopped scan leaves nothing.

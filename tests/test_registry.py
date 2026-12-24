@@ -99,12 +99,14 @@ async def test_no_registry_is_asked_about_an_image_that_is_not_allowed(krane):
     )
     assert [(answer.image, answer.refused) for answer in answers] == [("", True)] * 3
     assert "TRIVY_ALLOWED_REGISTRIES" in answers[0].error
+    assert [answer.reason for answer in answers] == ["registry_not_allowed", "invalid_reference", "invalid_reference"]
     assert krane.calls() == []
 
 
 async def test_a_missing_platform_is_refused_with_the_digest_it_was_missing_from(krane):
     (answer,) = await krane.resolve(("ghcr.io/acme/app:1", "linux/s390x"))
     assert (answer.image, answer.digest, answer.refused) == ("", INDEX, True)
+    assert answer.reason == "platform_not_available"
     assert "It has: linux/amd64, linux/arm64" in answer.error
 
 
@@ -118,7 +120,7 @@ async def test_a_missing_platform_is_refused_with_the_digest_it_was_missing_from
 )
 async def test_an_answer_that_is_not_usable_can_be_tried_again(krane, body, reason):
     (answer,) = await krane.resolve(("ghcr.io/acme/app:1", ""), body=body)
-    assert (answer.image, answer.refused) == ("", False)
+    assert (answer.image, answer.refused, answer.reason) == ("", False, "lookup_failed")
     with pytest.raises(AssertionError, match=reason):
         raise AssertionError(answer.error)
 

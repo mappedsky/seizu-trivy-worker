@@ -57,6 +57,8 @@ installs.
   Trivy fail on one, and `make check` scans a real one. An index names its own platforms, so
   the one asked for is random for each scan. The message decides only between refused and failed.
 - **Skip the size check only for a digest that passed it** (`sizes.py`), never for a tag.
+- **Every refusal and timeout has a `ScanReason`,** set where it happens. It is copied into the graph,
+  so it never holds text from Trivy or a registry.
 - **Payload fields** are added in the plugin, with defaults. A field this worker must
   not ignore needs a new activity name there.
 - **The version starts with Trivy's.** `tests/test_image.py` and `make check` check it.

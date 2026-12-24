@@ -9,6 +9,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from seizu_trivy_worker_plugin.payloads import ScanReason
+
 from seizu_trivy_worker.images import ImageRefusedError, is_digest
 
 _PART = r"[a-z0-9][a-z0-9_.-]{0,31}"
@@ -65,7 +67,7 @@ def requested_platform(value: str) -> Platform | None:
     try:
         return parse_platform(value)
     except ValueError as exc:
-        raise ImageRefusedError(str(exc)) from None
+        raise ImageRefusedError(str(exc), ScanReason.INVALID_REFERENCE) from None
 
 
 def _platform_image(entry: Any) -> PlatformImage | None:
@@ -124,4 +126,4 @@ def choose(images: list[PlatformImage], wanted: Platform | None, default: Platfo
         else f"this multi-platform image has none for {default}, the Trivy worker's TRIVY_DEFAULT_PLATFORM, and the"
         " scan names no other"
     )
-    raise ImageRefusedError(f"{reason}. It has: {listed or 'no platform'}")
+    raise ImageRefusedError(f"{reason}. It has: {listed or 'no platform'}", ScanReason.PLATFORM_NOT_AVAILABLE)

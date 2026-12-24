@@ -12,6 +12,8 @@ import ipaddress
 import re
 from dataclasses import dataclass
 
+from seizu_trivy_worker_plugin.payloads import ScanReason
+
 _HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::[0-9]{1,5})?")
 _REPOSITORY = re.compile(r"[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*)*")
 _TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
@@ -23,6 +25,10 @@ _DOCKER_HUB_ALIASES = frozenset({"index.docker.io", "registry-1.docker.io"})
 
 class ImageRefusedError(ValueError):
     """The image may not be scanned. Its text is shown to users."""
+
+    def __init__(self, message: str, reason: ScanReason) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -80,7 +86,7 @@ def parse_image(value: str) -> ImageReference:
 
     Raises :class:`ImageRefusedError` if it is not one.
     """
-    refused = ImageRefusedError(f"{value[:200]!r} is not a container image reference")
+    refused = ImageRefusedError(f"{value[:200]!r} is not a container image reference", ScanReason.INVALID_REFERENCE)
     name, at, digest = value.partition("@")
     if at and not is_digest(digest):
         raise refused
@@ -132,7 +138,8 @@ class AllowedRegistries:
                 return
         raise ImageRefusedError(
             f"{image.registry}/{image.repository} is not in a registry this Trivy worker may scan."
-            " Its operator lists them in TRIVY_ALLOWED_REGISTRIES"
+            " Its operator lists them in TRIVY_ALLOWED_REGISTRIES",
+            ScanReason.REGISTRY_NOT_ALLOWED,
         )
 
     def __str__(self) -> str:
