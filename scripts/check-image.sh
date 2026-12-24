@@ -25,6 +25,8 @@ echo "== has the Trivy its version names"
 version="$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\).*"$/\1/p' "${root}/pyproject.toml")"
 docker run --rm --network none "$image" trivy --version | grep -qx "Version: ${version}"
 
+docker run --rm --network none "$image" krane version >/dev/null
+
 echo "== refuses to start without its registries and location"
 if docker run --rm --network none "$image" >/dev/null 2>&1; then
   echo "it started" >&2
@@ -62,20 +64,20 @@ if ! uv run --project "$root" --frozen --no-sync python \
   exit 1
 fi
 
-echo "== saved one complete report and SBOM"
+echo "== saved one complete report and SBOM for each platform"
 docker exec "${name}-worker" python -c '
 import json, pathlib
-report, sbom = sorted(
-    (path for path in pathlib.Path("/var/lib/trivy/reports").rglob("*") if path.is_file()),
-    key=lambda path: path.suffix != ".json",
-)
-assert (report.suffix, sbom.suffix, report.stem) == (".json", ".cdx", sbom.stem), (report, sbom)
-content = json.loads(report.read_text())
-assert content["Metadata"]["RepoDigests"]
-# As a scan of the image itself writes it, without the path of the SBOM.
-assert content["ArtifactType"] == "container_image"
-assert "image.cdx" not in report.read_text()
-assert json.loads(sbom.read_text())["bomFormat"] == "CycloneDX"
-# So that the next scan does not download its layers again.
-assert (pathlib.Path("/var/cache/trivy/seizu-checked-sizes") / report.stem).is_file()
+files = [path for path in pathlib.Path("/var/lib/trivy/reports").rglob("*") if path.is_file()]
+reports = [path for path in files if path.suffix == ".json"]
+assert len(reports) == 2, files
+assert set(files) == {path.with_suffix(suffix) for path in reports for suffix in (".json", ".cdx")}, files
+for report in reports:
+    content = json.loads(report.read_text())
+    assert content["Metadata"]["RepoDigests"]
+    # As a scan of the image itself writes it, without the path of the SBOM.
+    assert content["ArtifactType"] == "container_image"
+    assert "image.cdx" not in report.read_text()
+    assert json.loads(report.with_suffix(".cdx").read_text())["bomFormat"] == "CycloneDX"
+    # So that the next scan does not download its layers again.
+    assert (pathlib.Path("/var/cache/trivy/seizu-checked-sizes") / report.stem).is_file()
 '

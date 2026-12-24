@@ -32,10 +32,11 @@ It makes outbound connections only, to the hosts in [Network access](#network-ac
 - **Give `/tmp` a volume with a size limit**, such as a Kubernetes `emptyDir` with
   `sizeLimit`. It holds the unpacked layers of the image being scanned and downloads of
   Trivy's databases, so allow for `TRIVY_MAX_IMAGE_SIZE` and about 2 GB more.
-- **Keep `/var/cache/trivy` between restarts, and name images by digest.** Trivy downloads
+- **Keep `/var/cache/trivy` between restarts.** Trivy downloads
   every layer of an image to check it against `TRIVY_MAX_IMAGE_SIZE`. The worker remembers
   there which digests passed, and later scans of them download only layers whose analysis is
-  not cached. An image named by a tag is downloaded in full at every scan, because a tag can move.
+  not cached. It also remembers which images a multi-platform one has, which saves requests
+  that count against a registry's limits.
 - The rest of the file system can be read-only, and the container needs no capabilities.
 
 ### Tags
@@ -62,6 +63,7 @@ gh attestation verify oci://ghcr.io/mappedsky/seizu-trivy-worker:0.77.0.1 \
 | Variable | Default | What it controls |
 |---|---|---|
 | `TRIVY_ALLOWED_REGISTRIES` | required | Comma-separated registries whose images may be scanned, below |
+| `TRIVY_DEFAULT_PLATFORM` | `linux/amd64` | What to scan of a [multi-platform image](#multi-platform-images) when a scan names no platform |
 | `TRIVY_RESULTS_LOCATION` | required | Where reports go: `s3://bucket/prefix` or an absolute path |
 | `TRIVY_RESULTS_S3_BUCKET_OWNER` | none | The AWS account that must own the bucket. S3 refuses the write otherwise |
 | `TRIVY_SBOM_LOCATION` | beside the reports | Where [SBOMs](#scanning-from-an-sbom) are kept: `s3://bucket/prefix` or an absolute path. Its bucket must have the same owner |
@@ -95,12 +97,16 @@ its official images are in `docker.io/library`.
 falls back to plain HTTP and sends the registry's credentials with it, so the worker does not
 start with one listed here or as a database mirror. Use a DNS name with a certificate.
 
-### Images it refuses
+### Multi-platform images
 
-Besides images in other registries and over the size limits, it refuses **multi-platform
-images**: a tag or digest that names the index of several platforms. Trivy would scan
-one platform and report it under the index's digest, which cartography can't match. Name
-the image of each platform by its own digest.
+A tag or digest can name an index of several images, one for each platform. The worker scans
+one of them, by its own digest, which is what cartography attaches findings to. It looks that
+up with [krane](https://github.com/google/go-containerregistry), which signs in to
+registries as Trivy does.
+
+- A scan can name the platform, as `os/architecture[/variant]`. **An image without it is refused.**
+- Otherwise it is `TRIVY_DEFAULT_PLATFORM`, or the only platform the image has.
+- Seizu asks for this since plugin `0.4.0`. For an older one, multi-platform images are refused.
 
 ### Network access
 
@@ -180,8 +186,7 @@ SBOM. That finds new vulnerabilities in the same packages, in well under a secon
 **without the registry**, so it needs no layer cache and works in a new container.
 
 - **A full scan is done instead** when the SBOM is missing, damaged, rejected by Trivy or
-  can't be read, and always for an image named by tag. The worker logs why, unless it is
-  only missing.
+  can't be read. The worker logs why, unless it is only missing.
 - **The report doesn't depend on the SBOM's location.** If the SBOM can't be saved, the
   worker logs an error and the next scan is a full one.
 - **Packages are as the last full scan listed them.** Seizu asks for a full one again after a
@@ -213,14 +218,14 @@ all images, not only the last scan's, which is why this worker keeps one locatio
 ## Security model
 
 - **The worker trusts no payload.** Anyone who can write to the task queue can send
-  one. A payload names an image, a time limit and whether an SBOM will do; the image is checked here against the
+  one. A payload names an image, its platform, a time limit and whether an SBOM will do; the image is checked here against the
   allowed registries, whatever Seizu checked before. Seizu also asks it before showing the
   findings of an earlier scan, so an image it would refuse shows none.
 - **The allowed registries limit images, not connections.** Limit those with
   [your network](#network-access).
 - **Users choose images, never commands, registries or locations.** The worker builds
   Trivy's argument list itself and never uses a shell.
-- **Trivy gets a minimal environment:** what it needs to reach and sign in to registries.
+- **Trivy and krane get a minimal environment:** what it needs to reach and sign in to registries.
 - **Images are untrusted.** Trivy unpacks them in a temporary directory, ignores
   configuration files, and makes no requests about their contents. It still holds the
   worker's credentials while it does, so give them read access to images, write
@@ -248,5 +253,8 @@ make check   # build the image, then run the plugin's workflow and a real scan o
 2. Set this repository's version in `pyproject.toml`, and `__version__` in
    `seizu_trivy_worker/__init__.py`, to the same release. Run `uv lock`.
 3. Run `make check`, merge, and tag `v<version>`.
+
+Move krane to its latest release at least seven days old at the same time, and check that its
+registry library still falls back to HTTP only for the hosts `require_https` refuses.
 
 For a fix of our own, add or raise the fourth number of the version instead.

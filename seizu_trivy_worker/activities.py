@@ -1,6 +1,7 @@
-"""The Temporal activities: scan one image, and say which images may be scanned.
+"""The Temporal activities: look up which images names stand for, scan one image, and say
+which images may be scanned.
 
-Security posture: a payload names an image, a time limit and whether a saved SBOM
+Security posture: a payload names an image, a platform, a time limit and whether a saved SBOM
 will do, and nothing else is taken from it. The image is parsed and checked against the operator's registries
 here, whatever Seizu did before; the command is built here from constants, run from
 an argument list without a shell, and given only the variables it needs.
@@ -11,6 +12,9 @@ configuration files turned off, so nothing it unpacks can configure it.
 A full scan has two steps: list the image's packages in an SBOM, then match that with
 the vulnerability database. The SBOM is saved, so a later scan of the same digest can
 be the second step alone, without the registry.
+
+An image is scanned by the digest of one platform's image, which is what cartography
+attaches findings to. Trivy would report on a multi-platform index under the index's own.
 """
 
 import asyncio
@@ -25,6 +29,7 @@ import secrets
 import tempfile
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -32,12 +37,16 @@ from seizu_trivy_worker_plugin.payloads import (
     AUTHORIZE_IMAGES_ACTIVITY,
     IMAGE_REFUSED,
     REPORT_NOT_SAVED,
+    RESOLVE_IMAGES_ACTIVITY,
     SCAN_FAILED,
     SCAN_IMAGE_ACTIVITY,
     TrivyAuthorizeImagesInput,
     TrivyAuthorizeImagesResult,
     TrivyImageScanInput,
     TrivyImageScanResult,
+    TrivyResolvedImage,
+    TrivyResolveImagesInput,
+    TrivyResolveImagesResult,
 )
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
@@ -45,13 +54,15 @@ from temporalio.exceptions import ApplicationError
 from seizu_trivy_worker import process
 from seizu_trivy_worker.blocking import BlockingCalls
 from seizu_trivy_worker.images import ImageReference, ImageRefusedError, is_digest, parse_image
+from seizu_trivy_worker.platforms import choose, requested_platform
+from seizu_trivy_worker.registry import LookupFailedError, Registry
 from seizu_trivy_worker.reports import FileNotSavedError, FileStore, report_name, sbom_name
 from seizu_trivy_worker.settings import Settings, size_bytes
 from seizu_trivy_worker.sizes import CheckedSizes
 
 logger = logging.getLogger(__name__)
 
-# Trivy's whole environment: how to reach registries and sign in to them. Its own
+# Trivy's and krane's whole environment: how to reach registries and sign in to them. Its own
 # TRIVY_* variables are options, so they are never passed on. TRIVY_USERNAME and
 # TRIVY_PASSWORD would be sent to every registry.
 _PASSED_ENV = (
@@ -107,6 +118,8 @@ _SBOM_SAVE_SECONDS = 30
 # same for parsing.
 _MAX_SBOM_CALLS = 2
 _MAX_TIMEOUT_SECONDS = 24 * 60 * 60
+# Images looked up at once.
+_PARALLEL_LOOKUPS = 4
 _FAILURE_EXCERPT_MAX_CHARS = 2048
 _INDEX_ERROR = "no child with platform "
 _SIZE_ERROR = "exceeds maximum allowed size"
@@ -131,6 +144,10 @@ def _failure_excerpt(output: str) -> str:
     return message.strip()[:_FAILURE_EXCERPT_MAX_CHARS] if marker else output.strip()[-_FAILURE_EXCERPT_MAX_CHARS:]
 
 
+def _registry_env() -> dict[str, str]:
+    return {name: value for name in _PASSED_ENV if (value := os.environ.get(name))}
+
+
 def _refused(message: str) -> ApplicationError:
     return ApplicationError(message, type=IMAGE_REFUSED, non_retryable=True)
 
@@ -140,8 +157,8 @@ def _failure(exit_code: int, output: str) -> ApplicationError:
     excerpt = _failure_excerpt(output)
     if _INDEX_ERROR in excerpt:
         return _refused(
-            "this is a multi-platform image. Name the image of one platform by its digest, which is what"
-            " cartography attaches findings to"
+            "this is a multi-platform image, and this version of Seizu does not choose a platform. Upgrade it, or"
+            " name the image of one platform by its digest"
         )
     if _SIZE_ERROR in excerpt:
         return _refused(f"{excerpt}. The Trivy worker's operator sets the limit in TRIVY_MAX_IMAGE_SIZE")
@@ -231,7 +248,7 @@ class _TrivyRun:
         self._deadline = deadline
         self._timeout_seconds = timeout_seconds
         self._grace = _TIMEOUT_GRACE_SECONDS if grace is None else grace
-        self._env = {name: value for name in _PASSED_ENV if (value := os.environ.get(name))}
+        self._env = _registry_env()
 
     @property
     def remaining(self) -> float:
@@ -275,6 +292,7 @@ class TrivyActivities:
         self._file_calls = BlockingCalls(_MAX_SBOM_CALLS)
         self._max_image_bytes = size_bytes(settings.max_image_size)
         self._checked_sizes = CheckedSizes(settings.cache_dir)
+        self._registry = Registry(settings.krane_bin, settings.cache_dir, _registry_env())
 
     def _argv(self, command: str, output: pathlib.Path, options: list[str], target: str) -> list[str]:
         argv = [
@@ -317,6 +335,44 @@ class TrivyActivities:
             except ImageRefusedError as exc:
                 result.refused[name] = str(exc)
         return result
+
+    async def _resolve(self, name: str, platform: str) -> TrivyResolvedImage:
+        digest = ""
+        try:
+            # Before the registry is asked anything.
+            image = self._authorize(name)
+            wanted = requested_platform(platform)
+            digest = await self._registry.digest(image)
+            pinned = replace(image, version=digest)
+            images = await self._registry.platform_images(pinned)
+            if images is None:
+                return TrivyResolvedImage(image=str(pinned), digest=digest)
+            chosen = choose(images, wanted, self._settings.default_platform)
+        except (ImageRefusedError, LookupFailedError) as exc:
+            logger.warning("Could not choose what to scan of %.300s: %s", name, exc)
+            return TrivyResolvedImage(digest=digest, error=str(exc), refused=isinstance(exc, ImageRefusedError))
+        return TrivyResolvedImage(
+            image=str(replace(image, version=chosen.digest)), digest=chosen.digest, platform=str(chosen.platform)
+        )
+
+    @activity.defn(name=RESOLVE_IMAGES_ACTIVITY)
+    async def resolve_images(self, request: TrivyResolveImagesInput) -> TrivyResolveImagesResult:
+        """The image of one platform that each name stands for, by digest, if this worker may scan it."""
+        timeout_seconds = min(max(1, request.timeout_seconds), _MAX_TIMEOUT_SECONDS)
+        late = TrivyResolvedImage(error=f"looking up this scan's images took more than {timeout_seconds}s")
+        answers = [late] * len(request.images)
+        remaining = iter(list(enumerate(zip(request.images, request.platforms, strict=True))))
+
+        async def resolve_remaining() -> None:
+            for index, (name, platform) in remaining:
+                answers[index] = await self._resolve(name, platform)
+
+        async with _heartbeats():
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(timeout_seconds), asyncio.TaskGroup() as tasks:
+                    for _ in range(_PARALLEL_LOOKUPS):
+                        tasks.create_task(resolve_remaining())
+        return TrivyResolveImagesResult(answers)
 
     @activity.defn(name=SCAN_IMAGE_ACTIVITY)
     async def scan_image(self, scan: TrivyImageScanInput) -> TrivyImageScanResult:

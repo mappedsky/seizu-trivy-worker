@@ -9,9 +9,14 @@ FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada
 # This repository's version starts with this release. Upgrading it: README.md.
 FROM ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 AS trivy
 
+# Looks up which image a tag or a multi-platform index stands for, with the registry library
+# and sign-in methods Trivy has. Trivy's own commands can't.
+FROM gcr.io/go-containerregistry/krane:v0.22.1@sha256:40ee42816caca2db6f55da7587ee197cac76999681419ba73ad17562362523bd AS krane
+
 FROM python:3.14-slim-trixie@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0ee0ce9fe9cf42529e419f76
 
 COPY --from=trivy /usr/local/bin/trivy /usr/local/bin/trivy
+COPY --from=krane /ko-app/krane /usr/local/bin/krane
 
 # The worker owns only its home, Trivy's cache and a directory for reports.
 RUN useradd --uid 10001 --user-group --home-dir /home/trivy --create-home --shell /usr/sbin/nologin trivy \
@@ -36,5 +41,5 @@ ENV PYTHONPATH=/opt/seizu \
     DOCKER_CONFIG=/etc/trivy/docker
 
 USER 10001
-RUN python -c "import seizu_trivy_worker.worker" && trivy --version
+RUN python -c "import seizu_trivy_worker.worker" && trivy --version && krane version
 CMD ["python", "-m", "seizu_trivy_worker.worker"]

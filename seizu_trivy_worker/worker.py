@@ -1,6 +1,6 @@
 """The Temporal activity worker: ``python -m seizu_trivy_worker.worker``.
 
-Registers two activities. The workflow that calls them belongs to
+Registers three activities. The workflow that calls them belongs to
 seizu-trivy-worker-plugin and runs in Seizu's own Temporal worker. README.md lists
 the environment variables.
 """
@@ -38,7 +38,7 @@ async def _run_worker() -> None:
         address=settings.temporal_address,
         namespace=settings.temporal_namespace,
         task_queue=settings.task_queue,
-        activities=[trivy.scan_image, trivy.authorize_images],
+        activities=[trivy.scan_image, trivy.authorize_images, trivy.resolve_images],
         max_concurrent_activities=MAX_CONCURRENT_SCANS,
         started_message=(
             f"Trivy worker started: version={__version__} results={reports} sboms={sboms}"
