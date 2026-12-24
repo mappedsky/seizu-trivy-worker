@@ -6,7 +6,7 @@ in it is trusted: a digest is checked before use, and the image is then fetched 
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from seizu_trivy_worker_plugin.payloads import ScanReason
@@ -36,6 +36,10 @@ class Platform:
     def __str__(self) -> str:
         return "/".join(part for part in (self.os, self.architecture, self.variant) if part)
 
+    def listed(self) -> Platform:
+        """As images here have it: without its architecture's default variant, which an index may name or not."""
+        return replace(self, variant="") if self.variant == _DEFAULT_VARIANTS.get(self.architecture) else self
+
 
 @dataclass(frozen=True)
 class PlatformImage:
@@ -50,22 +54,28 @@ def parse_platform(value: str) -> Platform:
     match = _PLATFORM.fullmatch(value)
     if not match:
         raise ValueError(f"{value[:100]!r} is not a platform. Name one as os/architecture, such as linux/arm64")
-    platform = Platform(match[1], match[2], match[3] or "")
-    # The same platform, which an index may name either way.
-    if platform.variant == _DEFAULT_VARIANTS.get(platform.architecture):
-        return Platform(platform.os, platform.architecture)
-    return platform
+    return Platform(match[1], match[2], match[3] or "")
 
 
-def requested_platform(value: str) -> Platform | None:
-    """The platform a scan asks for. None if it does not say, or the graph did not know a part of it.
+def requested_platform(value: str, default: Platform) -> Platform | None:
+    """The platform a scan asks for. None if it leaves that to the worker.
 
-    Raises :class:`ImageRefusedError`.
+    The graph can say that a part is unknown: it is the default platform's, and what is known
+    still counts. Raises :class:`ImageRefusedError`.
     """
-    if not value or _UNKNOWN in value.split("/"):
+    parts = value.split("/")
+    if not value or all(part == _UNKNOWN for part in parts):
         return None
+    if parts[0] == _UNKNOWN:
+        parts[0] = default.os
+    if parts[1:2] == [_UNKNOWN]:
+        if parts[0] == default.os:
+            return None
+        parts[1] = default.architecture
+    if parts[2:] == [_UNKNOWN]:
+        del parts[2]
     try:
-        return parse_platform(value)
+        return parse_platform("/".join(parts))
     except ValueError as exc:
         raise ImageRefusedError(str(exc), ScanReason.INVALID_REFERENCE) from None
 
@@ -85,7 +95,8 @@ def _platform_image(entry: Any) -> PlatformImage | None:
     if _UNKNOWN in parts:
         return None
     try:
-        return PlatformImage(entry["digest"], parse_platform("/".join(str(part) for part in parts if part)))
+        platform = parse_platform("/".join(str(part) for part in parts if part))
+        return PlatformImage(entry["digest"], platform.listed())
     except ValueError:
         return None
 
@@ -100,9 +111,14 @@ def read_index(manifest: bytes) -> list[PlatformImage | str] | None:
         # Optional in an OCI index.
         if content.get("mediaType") in _INDEX_TYPES or ("manifests" in content and "mediaType" not in content):
             entries = content["manifests"]
+            if not isinstance(entries, list):
+                raise ValueError("an index without a list of images")
             return [listed for entry in entries if (listed := _nested_index(entry) or _platform_image(entry))]
         if "manifests" in content:
             raise ValueError("an index of an unknown type")
+        # The second is that of Docker's old images.
+        if not any(isinstance(content.get(layers), list) for layers in ("layers", "fsLayers")):
+            raise ValueError("neither an image nor an index")
     except (KeyError, TypeError, AttributeError, RecursionError) as exc:
         raise ValueError(type(exc).__name__) from exc
     return None
@@ -122,7 +138,7 @@ def choose(
         for image in images
         if (image.platform.os, image.platform.architecture) == (platform.os, platform.architecture)
     ]
-    exact = [image for image in same if image.platform.variant == platform.variant]
+    exact = [image for image in same if image.platform == platform.listed()]
     # Without a variant any will do, such as the arm/v7 image of a cluster known to be arm.
     if found := exact or ([] if platform.variant else same):
         return found[0]

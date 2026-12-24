@@ -136,6 +136,6 @@ async def test_a_bad_sbom_location_stops_startup(monkeypatch):
 def test_the_default_platform_is_checked_at_startup():
     assert str(Settings.from_env(_REQUIRED).default_platform) == "linux/amd64"
     arm = Settings.from_env({**_REQUIRED, "TRIVY_DEFAULT_PLATFORM": "linux/arm64/v8"})
-    assert str(arm.default_platform) == "linux/arm64"
+    assert str(arm.default_platform) == "linux/arm64/v8"
     with pytest.raises(ValueError, match="TRIVY_DEFAULT_PLATFORM"):
         Settings.from_env({**_REQUIRED, "TRIVY_DEFAULT_PLATFORM": "arm64"})

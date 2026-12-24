@@ -1,6 +1,7 @@
 """Looking up images, against a stub of krane."""
 
 import base64
+import errno
 import hashlib
 import json
 import pathlib
@@ -178,6 +179,20 @@ async def test_one_registry_that_does_not_answer_fails_its_image_alone(krane, mo
     assert "did not answer" in slow.error and fast.digest == AMD64
 
 
+async def test_a_lookup_this_worker_has_no_room_for_fails_its_image_alone(krane, monkeypatch):
+    run = registry.process.run
+
+    async def full(argv, **options):
+        if "ghcr.io/acme/full:1" in argv:
+            raise OSError(errno.ENOSPC, "No space left on device", "/work/krane-1")
+        return await run(argv, **options)
+
+    monkeypatch.setattr(registry.process, "run", full)
+    failed, fine = await krane.resolve(("ghcr.io/acme/full:1", ""), ("ghcr.io/acme/app:1", ""))
+    assert (failed.reason, fine.digest) == ("lookup_failed", AMD64)
+    assert "No space left" in failed.error and "/work" not in failed.error
+
+
 async def test_krane_gets_only_what_it_needs(krane, monkeypatch, tmp_path):
     monkeypatch.setenv("TRIVY_PASSWORD", "secret")
     monkeypatch.setenv("GITHUB_TOKEN", "secret")
@@ -216,6 +231,14 @@ async def test_a_nested_index_that_cannot_be_read_is_not_a_missing_platform(kran
     name = f"ghcr.io/acme/app@{_digest(outer)}"
     (answer,) = await krane.resolve((name, "linux/arm64"))
     assert (answer.refused, answer.reason) == (False, "lookup_failed")
+
+
+async def test_an_image_listed_as_an_index_is_not_a_missing_platform(krane):
+    outer = _index((ARM64, "arm64"), nested=(AMD64,))
+    krane.serve(outer)
+    name = f"ghcr.io/acme/app@{_digest(outer)}"
+    lacking, found = await krane.resolve((name, "linux/s390x"), (name, "linux/arm64"))
+    assert (lacking.refused, lacking.reason, found.digest) == (False, "lookup_failed", ARM64)
 
 
 @pytest.mark.parametrize("nested_first", [True, False])

@@ -114,7 +114,7 @@ async def check(client: Client, task_queue: str) -> list[str]:
         recent = {image.image: image for image in (await scan([IMAGE, _IMAGES[1]], 3600)).images}
     by_name = {image.image: image for image in result.images}
     by_status = {image.platform: image for image in index.images}
-    amd64, arm64, mips = (by_status.get(platform) for platform in ("linux/amd64", "linux/arm64", ""))
+    amd64, arm64, mips = (by_status.get(platform) for platform in ("linux/amd64", "linux/arm64", "linux/mips64le"))
     missing, other, lookalike, option, scanned = (by_name[image] for image in _IMAGES)
     checks = {
         "a scan with failed images completes with errors": result.status == STATUS_COMPLETED_WITH_ERRORS,

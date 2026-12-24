@@ -16,6 +16,7 @@ import os
 import pathlib
 import tempfile
 import uuid
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import asdict, replace
 from typing import Any
@@ -105,6 +106,14 @@ class Registry:
         return await self._run(command, image)
 
     async def _run(self, command: str, image: ImageReference, credentials: tuple[str, str] | None = None) -> bytes:
+        try:
+            return await self._output(command, image, credentials)
+        except OSError as exc:
+            # Such as a full disk. The reason without the path, which is this worker's own.
+            logger.error("Could not run krane for %s: %s", image, exc)
+            raise LookupFailedError(f"the Trivy worker could not run the lookup: {exc.strerror or exc}") from exc
+
+    async def _output(self, command: str, image: ImageReference, credentials: tuple[str, str] | None) -> bytes:
         with tempfile.TemporaryDirectory(prefix="krane-", ignore_cleanup_errors=True) as work:
             output = pathlib.Path(work) / "output"
             env = {**self._env, "TMPDIR": work}
@@ -153,12 +162,13 @@ class Registry:
         images: list[PlatformImage] = []
         unread: Exception | None = None
         seen = {image.version}
-        entries = [(entry, 1) for entry in listed]
+        platform = (wanted or default).listed()
+        entries = deque((entry, 1) for entry in listed)
         while entries:
-            entry, depth = entries.pop(0)
+            entry, depth = entries.popleft()
             if isinstance(entry, PlatformImage):
                 images.append(entry)
-                if entry.platform == (wanted or default):
+                if entry.platform == platform:
                     break
             elif entry not in seen:
                 if depth > _MAX_DEPTH or len(seen) > _MAX_NESTED:
@@ -171,7 +181,10 @@ class Registry:
                     # Before a refusal: it may work later.
                     unread = exc
                     continue
-                entries[:0] = [(inner, depth + 1) for inner in nested or []]
+                if nested is None:
+                    unread = LookupFailedError("the image's index lists an image as another index")
+                    continue
+                entries.extendleft((inner, depth + 1) for inner in reversed(nested))
         return choose(images, wanted, default, unread)
 
     async def _listed(self, image: ImageReference) -> list[PlatformImage | str] | None:

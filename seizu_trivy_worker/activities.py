@@ -351,7 +351,7 @@ class TrivyActivities:
         try:
             # Before the registry is asked anything.
             image = self._authorize(name)
-            wanted = requested_platform(platform)
+            wanted = requested_platform(platform, self._settings.default_platform)
             digest = await self._registry.digest(image)
             pinned = replace(image, version=digest)
             chosen = await self._registry.platform_image(pinned, wanted, self._settings.default_platform)

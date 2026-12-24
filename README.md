@@ -108,7 +108,10 @@ token that Trivy uses.
 - A scan can name the platform, as `os/architecture[/variant]`. **An image without it is refused.**
 - An index can list other indexes. They are read in order until the platform is found, up to 16 and 3 deep. If it is
   not found in those, the image is refused.
-- Otherwise it is `TRIVY_DEFAULT_PLATFORM`, or the only platform the image has.
+- Otherwise it is `TRIVY_DEFAULT_PLATFORM`, or the only platform the image has. A part that the scan calls
+  `unknown` is also the default's.
+- An image that is for one platform only is scanned whatever platform is named: it is what a
+  container of that name runs.
 - Seizu asks for this since plugin `0.4.0`. For an older one, multi-platform images are refused.
 
 ### Network access
@@ -186,7 +189,9 @@ Trivy's vulnerability database. The SBOM is kept:
 
 When Seizu's records say the last full scan is recent enough, it asks for a scan from the
 SBOM. That finds new vulnerabilities in the same packages, in well under a second and
-**without the registry**, so it needs no layer cache and works in a new container.
+**without downloading the image**, so it needs no layer cache and works in a new container. An
+image named by its own digest needs no registry at all. A tag, or the digest of a
+[multi-platform image](#multi-platform-images), is looked up there first.
 
 - **A full scan is done instead** when the SBOM is missing, damaged, rejected by Trivy or
   can't be read. The worker logs why, unless it is only missing.

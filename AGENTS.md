@@ -49,7 +49,7 @@ installs.
   It is used only for an image named by digest, and only if it is whole and names that digest.
   Its name must not end in `.json`, or cartography reads it.
 - **Check the registry before using an SBOM** too, although the registry is not contacted.
-- **Never scan another platform than the one asked for.** An image that lacks it is refused. Only a
+- **Never scan another platform of an index than the one asked for.** An index that lacks it is refused. Only a
   scan that names none gets the default, or the image's only one.
 - **Check the registry before looking an image up.** krane sends it this worker's credentials too. What an
   index says is untrusted: check each digest, and each manifest against its digest before it is read or remembered.

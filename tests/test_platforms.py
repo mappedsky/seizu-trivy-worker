@@ -66,7 +66,18 @@ def test_the_image_of_one_platform_is_no_index():
 
 
 @pytest.mark.parametrize(
-    "manifest", [b"", b"<html>", b"[]", b"null", b'{"manifests": 1}', b'{"manifests": [1]}', b"[" * 100_000]
+    "manifest",
+    [
+        b"",
+        b"<html>",
+        b"[]",
+        b"null",
+        b"{}",
+        b'{"manifests": 1}',
+        b'{"manifests": {}}',
+        b'{"manifests": [1]}',
+        b"[" * 100_000,
+    ],
 )
 def test_what_is_neither_is_an_error(manifest):
     with pytest.raises(ValueError):
@@ -88,7 +99,7 @@ def test_what_is_neither_is_an_error(manifest):
 )
 def test_the_image_of_the_platform_is_chosen(wanted, expected):
     images = _images("linux/amd64/v3", "linux/amd64", "linux/arm/v6", "linux/arm/v7", "linux/arm64/v8", "windows/amd64")
-    assert choose(images, requested_platform(wanted), AMD64).digest == _digest(expected)
+    assert choose(images, requested_platform(wanted, AMD64), AMD64).digest == _digest(expected)
 
 
 def test_the_only_platform_is_scanned_unless_another_was_asked_for():
@@ -108,9 +119,28 @@ def test_a_missing_platform_is_refused_with_those_there_are():
         choose([], None, AMD64)
 
 
-def test_a_platform_the_graph_does_not_know_is_left_to_the_worker():
-    assert requested_platform("") is None
-    assert requested_platform("linux/unknown") is None
+def test_a_variant_that_was_asked_for_is_not_replaced_by_another():
+    with pytest.raises(ImageRefusedError, match="none for linux/amd64/v1. It has: linux/amd64/v3"):
+        choose(_images("linux/amd64/v3"), requested_platform("linux/amd64/v1", AMD64), AMD64)
+    (image,) = _images("linux/arm64")
+    assert choose([image], requested_platform("linux/arm64/v8", AMD64), AMD64) == image
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("", None),
+        ("unknown/unknown", None),
+        ("linux/unknown", None),
+        ("unknown/arm64", "linux/arm64"),
+        ("unknown/amd64", "linux/amd64"),
+        ("windows/unknown", "windows/amd64"),
+        ("linux/arm/unknown", "linux/arm"),
+    ],
+)
+def test_what_the_graph_does_not_know_of_a_platform_is_left_to_the_worker(value, expected):
+    platform = requested_platform(value, AMD64)
+    assert (platform and str(platform)) == expected
 
 
 @pytest.mark.parametrize(
@@ -120,4 +150,4 @@ def test_a_malformed_platform_is_refused(value):
     with pytest.raises(ValueError):
         parse_platform(value)
     with pytest.raises(ImageRefusedError, match="is not a platform"):
-        requested_platform(value)
+        requested_platform(value, AMD64)
