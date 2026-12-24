@@ -3,7 +3,15 @@ import json
 import pytest
 
 from seizu_trivy_worker.images import ImageRefusedError
-from seizu_trivy_worker.platforms import Platform, PlatformImage, choose, parse_platform, read_index, requested_platform
+from seizu_trivy_worker.platforms import (
+    Index,
+    Platform,
+    PlatformImage,
+    choose,
+    parse_platform,
+    read_index,
+    requested_platform,
+)
 
 _IMAGE = "application/vnd.oci.image.manifest.v1+json"
 _INDEX = "application/vnd.oci.image.index.v1+json"
@@ -24,31 +32,32 @@ def _index(*entries: dict[str, object], **extra: object) -> bytes:
 
 
 def _images(*names: str) -> list[PlatformImage]:
-    images = read_index(_index(*(_entry(name) for name in names)))
-    assert images is not None
-    return images
+    index = read_index(_index(*(_entry(name) for name in names)))
+    assert index is not None
+    return index.images
 
 
 def test_an_index_gives_only_the_images_of_platforms():
-    images = read_index(
+    index = read_index(
         _index(
             _entry("linux/amd64"),
             # A build attestation.
             _entry("unknown/unknown"),
             _entry("linux/arm64", mediaType=_INDEX),
+            _entry("linux/arm64", mediaType=_INDEX, digest="sha256:../../etc"),
             _entry("linux/arm", digest="sha256:../../etc"),
             _entry("linux/arm", digest=None),
             _entry("linux/s390x", platform=None),
             _entry("linux/--insecure"),
         )
     )
-    assert images == [PlatformImage(_digest("linux/amd64"), AMD64)]
+    assert index == Index([PlatformImage(_digest("linux/amd64"), AMD64)], nested=[_digest("linux/arm64")])
 
 
 @pytest.mark.parametrize("media_type", [None, "application/vnd.docker.distribution.manifest.list.v2+json"])
 def test_docker_lists_and_indexes_without_a_type_are_indexes(media_type):
     content = {"manifests": [_entry("linux/amd64")], **({"mediaType": media_type} if media_type else {})}
-    assert read_index(json.dumps(content).encode()) == [PlatformImage(_digest("linux/amd64"), AMD64)]
+    assert read_index(json.dumps(content).encode()) == Index([PlatformImage(_digest("linux/amd64"), AMD64)], [])
 
 
 def test_the_image_of_one_platform_is_no_index():

@@ -374,11 +374,13 @@ class TrivyActivities:
         late = TrivyResolvedImage(
             error=f"looking up this scan's images took more than {timeout_seconds}s", reason=ScanReason.LOOKUP_FAILED
         )
-        answers = [late] * len(request.images)
+        # Not the fault of these: Seizu asks for them again.
+        answers = [replace(late, not_reached=True)] * len(request.images)
         remaining = iter(list(enumerate(zip(request.images, request.platforms, strict=True))))
 
         async def resolve_remaining() -> None:
             for index, (name, platform) in remaining:
+                answers[index] = late
                 answers[index] = await self._resolve(name, platform)
 
         async with _heartbeats():

@@ -10,7 +10,7 @@ installs.
 |---|---|
 | `Dockerfile` | Python, Trivy's and krane's released binaries, the locked dependencies and the worker |
 | `seizu_trivy_worker/activities.py` | The Temporal activities: scanning checks one image, lists its packages in an SBOM or reads the saved one, matches it and saves the report; authorizing only checks images |
-| `seizu_trivy_worker/registry.py`, `platforms.py` | Looks up, with krane, which image a name stands for, and chooses one platform's of an index |
+| `seizu_trivy_worker/registry.py`, `platforms.py`, `azure_registry.py` | Looks up, with krane, which image a name stands for, and chooses one platform's of an index |
 | `seizu_trivy_worker/images.py` | Reads image references and holds the registry allowlist. **The security boundary** |
 | `seizu_trivy_worker/reports.py` | Where reports and SBOMs are kept: a directory or S3 |
 | `seizu_trivy_worker/sizes.py` | Remembers which digests are within the size limit |
@@ -52,7 +52,11 @@ installs.
 - **Never scan another platform than the one asked for.** An image that lacks it is refused. Only a
   scan that names none gets the default, or the image's only one.
 - **Check the registry before looking an image up.** krane sends it this worker's credentials too. What an
-  index says is untrusted: check each digest, and let krane check the manifest against it.
+  index says is untrusted: check each digest, and each manifest against its digest before it is read or remembered.
+  krane does not for every type, and what is remembered counts for every registry.
+- **Sign in to Azure registries here, not with krane** (`azure_registry.py`): it asks for a token that a
+  registry can be set to refuse. Keep to what Trivy does, so that a lookup works wherever a scan would.
+- **Say which images a lookup did not get to** (`not_reached`). Seizu asks for them again, and counts no attempt.
 - **Never report on a multi-platform index.** `resolve_images` turns one into an image first. Asking for a platform it does not have makes
   Trivy fail on one, and `make check` scans a real one. An index names its own platforms, so
   the one asked for is random for each scan. The message decides only between refused and failed.

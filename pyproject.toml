@@ -10,6 +10,7 @@ requires-python = ">=3.14,<3.15"
 # Installed into the image, hash-checked, from uv.lock.
 # The plugin holds the payloads.
 dependencies = [
+    "azure-identity>=1.27.1",
     "boto3>=1.44.6",
     "seizu-trivy-worker-plugin==0.2.0",
     "temporalio>=1.28.0",

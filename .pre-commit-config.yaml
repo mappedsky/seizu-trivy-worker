@@ -13,7 +13,10 @@ repos:
     -   id: debug-statements
     -   id: detect-private-key
     -   id: end-of-file-fixer
+        # Named by the digest of their exact bytes.
+        exclude: ^scripts/manifests/
     -   id: trailing-whitespace
+        exclude: ^scripts/manifests/
 -   repo: https://github.com/astral-sh/ruff-pre-commit
     rev: ef6cf06c079dd6b299dfc720b0f14400c9d168e1  # frozen: v0.17.5
     hooks:

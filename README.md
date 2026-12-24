@@ -102,9 +102,11 @@ start with one listed here or as a database mirror. Use a DNS name with a certif
 A tag or digest can name an index of several images, one for each platform. The worker scans
 one of them, by its own digest, which is what cartography attaches findings to. It looks that
 up with [krane](https://github.com/google/go-containerregistry), which signs in to
-registries as Trivy does.
+registries as Trivy does. For Azure Container Registry, the worker gets krane the same kind of
+token that Trivy uses.
 
 - A scan can name the platform, as `os/architecture[/variant]`. **An image without it is refused.**
+- An index can list other indexes. Up to 16 are read, 3 deep; an image with more is refused.
 - Otherwise it is `TRIVY_DEFAULT_PLATFORM`, or the only platform the image has.
 - Seizu asks for this since plugin `0.4.0`. For an older one, multi-platform images are refused.
 

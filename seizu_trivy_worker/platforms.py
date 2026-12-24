@@ -45,6 +45,13 @@ class PlatformImage:
     platform: Platform
 
 
+@dataclass(frozen=True)
+class Index:
+    images: list[PlatformImage]
+    # The digests of the indexes it lists, which hold more.
+    nested: list[str]
+
+
 def parse_platform(value: str) -> Platform:
     """Read a platform such as ``linux/arm64`` or ``linux/arm/v7``. Raises ``ValueError``."""
     match = _PLATFORM.fullmatch(value)
@@ -84,8 +91,8 @@ def _platform_image(entry: Any) -> PlatformImage | None:
         return None
 
 
-def read_index(manifest: bytes) -> list[PlatformImage] | None:
-    """The images of the platforms in an index. None if ``manifest`` is the image of one platform.
+def read_index(manifest: bytes) -> Index | None:
+    """What an index lists. None if ``manifest`` is the image of one platform.
 
     Raises ``ValueError`` if it is neither.
     """
@@ -93,7 +100,12 @@ def read_index(manifest: bytes) -> list[PlatformImage] | None:
         content: Any = json.loads(manifest)
         # Optional in an OCI index.
         if content.get("mediaType") in _INDEX_TYPES or ("manifests" in content and "mediaType" not in content):
-            return [image for entry in content["manifests"] if (image := _platform_image(entry))]
+            entries = content["manifests"]
+            nested = [str(entry.get("digest")) for entry in entries if entry.get("mediaType") in _INDEX_TYPES]
+            return Index(
+                [image for entry in entries if (image := _platform_image(entry))],
+                [digest for digest in nested if is_digest(digest)],
+            )
         if "manifests" in content:
             raise ValueError("an index of an unknown type")
     except (KeyError, TypeError, AttributeError, RecursionError) as exc:

@@ -1,5 +1,7 @@
 """Looking up images, against a stub of krane."""
 
+import base64
+import hashlib
 import json
 import pathlib
 import stat
@@ -8,13 +10,21 @@ import pytest
 from seizu_trivy_worker_plugin.payloads import TrivyResolvedImage, TrivyResolveImagesInput
 from temporalio.testing import ActivityEnvironment
 
-from seizu_trivy_worker import registry
+from seizu_trivy_worker import azure_registry, registry
 from seizu_trivy_worker.activities import TrivyActivities
 from seizu_trivy_worker.images import AllowedRegistries
 from seizu_trivy_worker.reports import DirectoryStore
 from seizu_trivy_worker.settings import Settings
 
-INDEX, AMD64, ARM64 = ("sha256:" + letter * 64 for letter in "abc")
+
+def _digest(content: str) -> str:
+    return f"sha256:{hashlib.sha256(content.encode()).hexdigest()}"
+
+
+_IMAGE = '{"layers": []}'
+_SHOW_IMAGE = f"printf %s '{_IMAGE}'"
+_OCI_INDEX = "application/vnd.oci.image.index.v1+json"
+AMD64, ARM64 = _digest(_IMAGE), "sha256:" + "c" * 64
 _MANIFEST = json.dumps(
     {
         # More than the end of the output that is kept for errors.
@@ -29,25 +39,41 @@ _MANIFEST = json.dumps(
         ],
     }
 )
+INDEX = _digest(_MANIFEST)
+
+
+def _index(*images: tuple[str, str], nested: tuple[str, ...] = ()) -> str:
+    entries = [
+        {
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": digest,
+            "platform": {"os": "linux", "architecture": architecture},
+        }
+        for digest, architecture in images
+    ]
+    entries += [{"mediaType": _OCI_INDEX, "digest": digest} for digest in nested]
+    return json.dumps({"mediaType": _OCI_INDEX, "manifests": entries})
 
 
 class Krane:
     def __init__(self, root: pathlib.Path) -> None:
         self._root = root
 
-    async def resolve(self, *images: tuple[str, str], body: str = "", timeout: int = 30) -> list[TrivyResolvedImage]:
-        (self._root / "manifest").write_text(_MANIFEST)
+    async def resolve(
+        self, *images: tuple[str, str], body: str = "", timeout: int = 30, allowed: str = "ghcr.io/acme"
+    ) -> list[TrivyResolvedImage]:
+        self.serve(_MANIFEST, _IMAGE)
         stub = self._root / "krane"
         stub.write_text(
             f'#!/bin/sh\necho "$@" >>{self._root}/calls\nenv >{self._root}/env\n'
             + (
                 body
-                or f"echo 'a warning' >&2\nif [ $1 = digest ]; then echo {INDEX}; else cat {self._root}/manifest; fi"
+                or f"echo 'a warning' >&2\nif [ $1 = digest ]; then echo {INDEX}; else cat {self._root}/${{3#*@}}; fi"
             )
         )
         stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
         settings = Settings(
-            allowed_registries=AllowedRegistries.parse("ghcr.io/acme"),
+            allowed_registries=AllowedRegistries.parse(allowed),
             results_location=str(self._root),
             krane_bin=str(stub),
             cache_dir=str(self._root / "cache"),
@@ -56,6 +82,10 @@ class Krane:
         request = TrivyResolveImagesInput([name for name, _ in images], [platform for _, platform in images], timeout)
         activities = TrivyActivities(settings, store, store)
         return (await ActivityEnvironment().run(activities.resolve_images, request)).images
+
+    def serve(self, *manifests: str) -> None:
+        for manifest in manifests:
+            (self._root / _digest(manifest)).write_text(manifest)
 
     def calls(self) -> list[str]:
         log = self._root / "calls"
@@ -88,7 +118,7 @@ async def test_what_a_digest_stands_for_is_asked_once(krane):
 
 async def test_the_image_of_one_platform_keeps_its_digest(krane):
     for _ in range(2):
-        (answer,) = await krane.resolve((f"ghcr.io/acme/app@{AMD64}", "linux/arm64"), body="echo '{\"layers\": []}'")
+        (answer,) = await krane.resolve((f"ghcr.io/acme/app@{AMD64}", "linux/arm64"), body=f"printf %s '{_IMAGE}'")
         assert answer == TrivyResolvedImage(image=f"ghcr.io/acme/app@{AMD64}", digest=AMD64)
     assert len(krane.calls()) == 1
 
@@ -115,7 +145,9 @@ async def test_a_missing_platform_is_refused_with_the_digest_it_was_missing_from
     [
         ("echo 'log' >&2; echo 'Error: GET https://ghcr.io: DENIED' >&2; exit 1", "look up the image: GET.*DENIED$"),
         ("echo no-digest", "no usable digest"),
-        (f"if [ $1 = digest ]; then echo {INDEX}; else echo '<html>'; fi", "manifest is not usable"),
+        (f"if [ $1 = digest ]; then echo {_digest('<html>')}; else printf '<html>'; fi", "manifest is not usable"),
+        # krane believes the registry about a signed manifest of schema 1.
+        (f"if [ $1 = digest ]; then echo {INDEX}; else echo '{{}}'; fi", "does not match its digest"),
     ],
 )
 async def test_an_answer_that_is_not_usable_can_be_tried_again(krane, body, reason):
@@ -126,16 +158,22 @@ async def test_an_answer_that_is_not_usable_can_be_tried_again(krane, body, reas
 
 
 async def test_every_image_has_an_answer_when_time_runs_out(krane):
-    body = f'case "$*" in *slow*) sleep 30;; esac; if [ $1 = digest ]; then echo {AMD64}; else echo "{{}}"; fi'
+    body = (
+        f"case \"$*\" in *slow*) sleep 30;; esac; if [ $1 = digest ]; then echo {AMD64}; else printf %s '{_IMAGE}'; fi"
+    )
     images = [("ghcr.io/acme/app:1", ""), *((f"ghcr.io/acme/slow:{number}", "") for number in range(6))]
     answers = await krane.resolve(*images, body=body, timeout=2)
     assert answers[0].digest == AMD64
     assert all("more than 2s" in answer.error and not answer.refused for answer in answers[1:])
+    # Four at once: those it had begun with, and those it never got to.
+    assert [answer.not_reached for answer in answers] == [False] * 5 + [True] * 2
 
 
 async def test_one_registry_that_does_not_answer_fails_its_image_alone(krane, monkeypatch):
     monkeypatch.setattr(registry, "_LOOKUP_SECONDS", 0.5)
-    body = f'case "$*" in *slow*) sleep 30;; esac; if [ $1 = digest ]; then echo {AMD64}; else echo "{{}}"; fi'
+    body = (
+        f"case \"$*\" in *slow*) sleep 30;; esac; if [ $1 = digest ]; then echo {AMD64}; else printf %s '{_IMAGE}'; fi"
+    )
     slow, fast = await krane.resolve(("ghcr.io/acme/slow:1", ""), ("ghcr.io/acme/app:1", ""), body=body)
     assert "did not answer" in slow.error and fast.digest == AMD64
 
@@ -147,3 +185,84 @@ async def test_krane_gets_only_what_it_needs(krane, monkeypatch, tmp_path):
     await krane.resolve(("ghcr.io/acme/app:1", ""))
     environment = (tmp_path / "env").read_text()
     assert "DOCKER_CONFIG=/etc/trivy/docker" in environment and "secret" not in environment
+
+
+async def test_a_manifest_that_is_not_its_digests_is_not_remembered(krane):
+    other = _index((ARM64, "amd64"))
+    name = f"ghcr.io/acme/app@{INDEX}"
+    (answer,) = await krane.resolve((name, ""), body=f"printf %s '{other}'")
+    assert (answer.image, answer.reason) == ("", "lookup_failed")
+    (answer,) = await krane.resolve((name, ""))
+    assert answer.digest == AMD64
+
+
+async def test_the_indexes_in_an_index_are_searched_too(krane):
+    inner = _index((ARM64, "arm64"))
+    middle = _index(nested=(_digest(inner),))
+    outer = _index((AMD64, "amd64"), nested=(_digest(middle), _digest(inner)))
+    krane.serve(inner, middle, outer)
+    name = f"ghcr.io/acme/app@{_digest(outer)}"
+    answers = await krane.resolve((name, "linux/arm64"), (name, "linux/s390x"))
+    assert (answers[0].digest, answers[0].platform) == (ARM64, "linux/arm64")
+    assert "It has: linux/amd64, linux/arm64" in answers[1].error
+    krane.calls()
+    await krane.resolve((name, "linux/arm64"))
+    assert krane.calls() == []
+
+
+async def test_a_nested_index_that_cannot_be_read_is_not_a_missing_platform(krane):
+    outer = _index((AMD64, "amd64"), nested=("sha256:" + "d" * 64,))
+    krane.serve(outer)
+    name = f"ghcr.io/acme/app@{_digest(outer)}"
+    (answer,) = await krane.resolve((name, "linux/arm64"))
+    assert (answer.refused, answer.reason) == (False, "lookup_failed")
+
+
+@pytest.mark.parametrize("wide", [True, False])
+async def test_indexes_that_nest_too_much_are_refused(krane, wide):
+    if wide:
+        outer = _index(nested=tuple(f"sha256:{number:064x}" for number in range(17)))
+    else:
+        outer = _index((AMD64, "amd64"))
+        for _ in range(4):
+            krane.serve(outer)
+            outer = _index(nested=(_digest(outer),))
+    krane.serve(outer)
+    (answer,) = await krane.resolve((f"ghcr.io/acme/app@{_digest(outer)}", ""))
+    assert (answer.refused, answer.reason, "not supported" in answer.error) == (True, "platform_not_available", True)
+
+
+async def test_an_azure_registry_gets_the_token_trivy_would_use(krane, monkeypatch, tmp_path):
+    monkeypatch.setenv("AZURE_TENANT_ID", "tenant")
+    monkeypatch.setenv("DOCKER_CONFIG", "/etc/trivy/docker")
+    signed_in = []
+
+    def sign_in(host, authority, tenant):
+        signed_in.append((host, tenant))
+        return "user", "acr-token"
+
+    monkeypatch.setattr(azure_registry, "_sign_in", sign_in)
+    seen = tmp_path / "configs"
+    seen.mkdir()
+    body = (
+        f'cp "$DOCKER_CONFIG/config.json" {seen}/$$\n'
+        f"if [ $1 = digest ]; then echo {AMD64}; else printf %s '{_IMAGE}'; fi"
+    )
+    images = [("acme.azurecr.io/app:1", ""), ("acme.azurecr.io/app:2", "")]
+    answers = await krane.resolve(*images, body=body, allowed="acme.azurecr.io")
+    assert [answer.digest for answer in answers] == [AMD64] * 2
+    assert signed_in == [("acme.azurecr.io", "tenant")]
+    auth = base64.b64encode(b"user:acr-token").decode()
+    assert {path.read_text() for path in seen.iterdir()} == {json.dumps({"auths": {"acme.azurecr.io": {"auth": auth}}})}
+
+
+async def test_an_azure_registry_that_refuses_the_identity_is_asked_with_other_credentials(krane, monkeypatch):
+    monkeypatch.setenv("AZURE_TENANT_ID", "tenant")
+    monkeypatch.setenv("DOCKER_CONFIG", "/etc/trivy/docker")
+    monkeypatch.setattr(azure_registry, "_sign_in", lambda *_: ("user", "no-access"))
+    body = (
+        "[ $DOCKER_CONFIG = /etc/trivy/docker ] || { echo 'Error: DENIED' >&2; exit 1; }\n"
+        f"if [ $1 = digest ]; then echo {AMD64}; else printf %s '{_IMAGE}'; fi"
+    )
+    (answer,) = await krane.resolve(("acme.azurecr.io/app:1", ""), body=body, allowed="acme.azurecr.io")
+    assert answer.digest == AMD64
