@@ -218,10 +218,42 @@ async def test_a_nested_index_that_cannot_be_read_is_not_a_missing_platform(kran
     assert (answer.refused, answer.reason) == (False, "lookup_failed")
 
 
+@pytest.mark.parametrize("nested_first", [True, False])
+async def test_a_nested_index_that_cannot_be_read_does_not_hide_a_platform_listed_elsewhere(krane, nested_first):
+    content = json.loads(_index((AMD64, "amd64"), nested=("sha256:" + "d" * 64,)))
+    if nested_first:
+        content["manifests"].reverse()
+    outer = json.dumps(content)
+    krane.serve(outer)
+    (answer,) = await krane.resolve((f"ghcr.io/acme/app@{_digest(outer)}", "linux/amd64"))
+    assert (answer.digest, answer.error) == (AMD64, "")
+    # Read only on the way to the platform.
+    assert len(krane.calls()) == (2 if nested_first else 1)
+
+
+async def test_the_only_image_is_not_taken_while_an_index_beside_it_cannot_be_read(krane):
+    outer = _index((ARM64, "arm64"), nested=("sha256:" + "d" * 64,))
+    krane.serve(outer)
+    (answer,) = await krane.resolve((f"ghcr.io/acme/app@{_digest(outer)}", ""))
+    assert (answer.image, answer.reason) == ("", "lookup_failed")
+
+
+async def test_the_first_image_of_a_platform_is_chosen_in_the_order_of_the_index(krane):
+    inner = _index((ARM64, "amd64"))
+    content = json.loads(_index((AMD64, "amd64"), nested=(_digest(inner),)))
+    content["manifests"].reverse()
+    outer = json.dumps(content)
+    krane.serve(inner, outer)
+    (answer,) = await krane.resolve((f"ghcr.io/acme/app@{_digest(outer)}", "linux/amd64"))
+    assert answer.digest == ARM64
+
+
 @pytest.mark.parametrize("wide", [True, False])
 async def test_indexes_that_nest_too_much_are_refused(krane, wide):
     if wide:
-        outer = _index(nested=tuple(f"sha256:{number:064x}" for number in range(17)))
+        inner = [_index((ARM64, f"arch{number}")) for number in range(17)]
+        krane.serve(*inner)
+        outer = _index(nested=tuple(map(_digest, inner)))
     else:
         outer = _index((AMD64, "amd64"))
         for _ in range(4):

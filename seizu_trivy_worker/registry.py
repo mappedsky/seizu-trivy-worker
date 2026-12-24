@@ -18,13 +18,14 @@ import tempfile
 import uuid
 from collections.abc import Mapping
 from dataclasses import asdict, replace
+from typing import Any
 
 from seizu_trivy_worker_plugin.payloads import ScanReason
 
 from seizu_trivy_worker import process
 from seizu_trivy_worker.azure_registry import AzureSignIn
 from seizu_trivy_worker.images import ImageReference, ImageRefusedError, is_digest
-from seizu_trivy_worker.platforms import Index, Platform, PlatformImage, read_index
+from seizu_trivy_worker.platforms import Platform, PlatformImage, choose, read_index
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,18 @@ class LookupFailedError(RuntimeError):
     """The registry gave no usable answer, and may give one later. Its text is shown to users."""
 
 
+def _nests_too_much() -> ImageRefusedError:
+    return ImageRefusedError(
+        f"this multi-platform image holds more than {_MAX_NESTED} others, or nests them more than {_MAX_DEPTH} deep,"
+        " which is not supported. Name the image of one platform by its digest",
+        ScanReason.PLATFORM_NOT_AVAILABLE,
+    )
+
+
+def _platform_image(item: Any) -> PlatformImage:
+    return PlatformImage(item["digest"], Platform(**item["platform"]))
+
+
 class _KnownDigests:
     """A small file for each digest, kept with Trivy's cache: what `read_index` found."""
 
@@ -50,22 +63,23 @@ class _KnownDigests:
     def _path(self, digest: str) -> pathlib.Path:
         return self._directory / f"{digest.replace(':', '-')}.json"
 
-    def get(self, digest: str) -> tuple[list[PlatformImage] | None] | None:
-        """What the digest stands for, in a tuple. None if that is not known."""
+    def get(self, digest: str) -> tuple[list[PlatformImage | str] | None] | None:
+        """What the digest's manifest lists, in a tuple. None if that is not known."""
         try:
             content = json.loads(self._path(digest).read_bytes())
             if content is None:
                 return (None,)
-            return ([PlatformImage(item["digest"], Platform(**item["platform"])) for item in content],)
+            return ([item if isinstance(item, str) else _platform_image(item) for item in content],)
         except OSError, ValueError, KeyError, TypeError:
             return None
 
-    def add(self, digest: str, images: list[PlatformImage] | None) -> None:
+    def add(self, digest: str, listed: list[PlatformImage | str] | None) -> None:
         partial = self._directory / f".{uuid.uuid4().hex}.partial"
         try:
             self._directory.mkdir(parents=True, exist_ok=True)
             try:
-                partial.write_text(json.dumps(None if images is None else [asdict(image) for image in images]))
+                items = None if listed is None else [item if isinstance(item, str) else asdict(item) for item in listed]
+                partial.write_text(json.dumps(items))
                 os.replace(partial, self._path(digest))
             finally:
                 partial.unlink(missing_ok=True)
@@ -125,41 +139,51 @@ class Registry:
             raise LookupFailedError("the registry gave no usable digest")
         return digest
 
-    async def platform_images(self, image: ImageReference) -> list[PlatformImage] | None:
-        """The images in the index that ``image`` names by digest. None if it is the image of one platform."""
+    async def platform_image(
+        self, image: ImageReference, wanted: Platform | None, default: Platform
+    ) -> PlatformImage | None:
+        """The image to scan of the index that ``image`` names by digest. None if it is one platform's image itself.
+
+        Reads the indexes it lists as they come, up to the platform's image. One that cannot be
+        read matters only if the image is not found elsewhere.
+        """
+        listed = await self._listed(image)
+        if listed is None:
+            return None
+        images: list[PlatformImage] = []
+        unread: Exception | None = None
+        seen = {image.version}
+        entries = [(entry, 1) for entry in listed]
+        while entries:
+            entry, depth = entries.pop(0)
+            if isinstance(entry, PlatformImage):
+                images.append(entry)
+                if entry.platform == (wanted or default):
+                    break
+            elif entry not in seen:
+                if depth > _MAX_DEPTH or len(seen) > _MAX_NESTED:
+                    unread = unread or _nests_too_much()
+                    continue
+                seen.add(entry)
+                try:
+                    nested = await self._listed(replace(image, version=entry))
+                except LookupFailedError as exc:
+                    # Before a refusal: it may work later.
+                    unread = exc
+                    continue
+                entries[:0] = [(inner, depth + 1) for inner in nested or []]
+        return choose(images, wanted, default, unread)
+
+    async def _listed(self, image: ImageReference) -> list[PlatformImage | str] | None:
+        """What `read_index` finds in the manifest that ``image`` names by digest."""
         if known := self._known.get(image.version):
             return known[0]
-        index = await self._index(image)
-        images = None if index is None else index.images + await self._nested_images(image, index.nested)
-        self._known.add(image.version, images)
-        return images
-
-    async def _index(self, image: ImageReference) -> Index | None:
         manifest = await self._krane("manifest", image)
         if f"sha256:{hashlib.sha256(manifest).hexdigest()}" != image.version:
             raise LookupFailedError("the registry's manifest does not match its digest, or is of a type too old")
         try:
-            return read_index(manifest)
+            listed = read_index(manifest)
         except ValueError as exc:
             raise LookupFailedError(f"the image's manifest is not usable ({exc})") from exc
-
-    async def _nested_images(self, image: ImageReference, digests: list[str]) -> list[PlatformImage]:
-        """The images in the indexes that an index lists. Raises :class:`ImageRefusedError` if there are too many."""
-        images: list[PlatformImage] = []
-        seen: set[str] = set()
-        depth = 0
-        while level := [digest for digest in dict.fromkeys(digests) if digest not in seen]:
-            depth += 1
-            seen.update(level)
-            if depth > _MAX_DEPTH or len(seen) > _MAX_NESTED:
-                raise ImageRefusedError(
-                    f"this multi-platform image holds more than {_MAX_NESTED} others, or nests them more than"
-                    f" {_MAX_DEPTH} deep, which is not supported. Name the image of one platform by its digest",
-                    ScanReason.PLATFORM_NOT_AVAILABLE,
-                )
-            digests = []
-            for digest in level:
-                if index := await self._index(replace(image, version=digest)):
-                    images += index.images
-                    digests += index.nested
-        return images
+        self._known.add(image.version, listed)
+        return listed

@@ -45,13 +45,6 @@ class PlatformImage:
     platform: Platform
 
 
-@dataclass(frozen=True)
-class Index:
-    images: list[PlatformImage]
-    # The digests of the indexes it lists, which hold more.
-    nested: list[str]
-
-
 def parse_platform(value: str) -> Platform:
     """Read a platform such as ``linux/arm64`` or ``linux/arm/v7``. Raises ``ValueError``."""
     match = _PLATFORM.fullmatch(value)
@@ -77,6 +70,12 @@ def requested_platform(value: str) -> Platform | None:
         raise ImageRefusedError(str(exc), ScanReason.INVALID_REFERENCE) from None
 
 
+def _nested_index(entry: Any) -> str | None:
+    """The digest of an entry that is an index itself."""
+    digest = str(entry.get("digest"))
+    return digest if entry.get("mediaType") in _INDEX_TYPES and is_digest(digest) else None
+
+
 def _platform_image(entry: Any) -> PlatformImage | None:
     """An entry of an index. None unless it is the image of a platform, such as for a build attestation."""
     if entry.get("mediaType") not in _IMAGE_TYPES or not is_digest(str(entry.get("digest"))):
@@ -91,8 +90,8 @@ def _platform_image(entry: Any) -> PlatformImage | None:
         return None
 
 
-def read_index(manifest: bytes) -> Index | None:
-    """What an index lists. None if ``manifest`` is the image of one platform.
+def read_index(manifest: bytes) -> list[PlatformImage | str] | None:
+    """What an index lists, in its order: images, and the digests of other indexes. None if it is an image itself.
 
     Raises ``ValueError`` if it is neither.
     """
@@ -101,11 +100,7 @@ def read_index(manifest: bytes) -> Index | None:
         # Optional in an OCI index.
         if content.get("mediaType") in _INDEX_TYPES or ("manifests" in content and "mediaType" not in content):
             entries = content["manifests"]
-            nested = [str(entry.get("digest")) for entry in entries if entry.get("mediaType") in _INDEX_TYPES]
-            return Index(
-                [image for entry in entries if (image := _platform_image(entry))],
-                [digest for digest in nested if is_digest(digest)],
-            )
+            return [listed for entry in entries if (listed := _nested_index(entry) or _platform_image(entry))]
         if "manifests" in content:
             raise ValueError("an index of an unknown type")
     except (KeyError, TypeError, AttributeError, RecursionError) as exc:
@@ -113,10 +108,13 @@ def read_index(manifest: bytes) -> Index | None:
     return None
 
 
-def choose(images: list[PlatformImage], wanted: Platform | None, default: Platform) -> PlatformImage:
+def choose(
+    images: list[PlatformImage], wanted: Platform | None, default: Platform, unread: Exception | None = None
+) -> PlatformImage:
     """The image to scan of those in an index. Raises :class:`ImageRefusedError` if there is none.
 
-    When no platform is asked for, the default one's, or the only one.
+    When no platform is asked for, the default one's, or the only one. ``unread`` is why the
+    index may hold others: raised instead, unless the platform is among ``images``.
     """
     platform = wanted or default
     same = [
@@ -128,6 +126,8 @@ def choose(images: list[PlatformImage], wanted: Platform | None, default: Platfo
     # Without a variant any will do, such as the arm/v7 image of a cluster known to be arm.
     if found := exact or ([] if platform.variant else same):
         return found[0]
+    if unread:
+        raise unread
     if wanted is None and len(images) == 1:
         return images[0]
     names = list(dict.fromkeys(str(image.platform) for image in images))

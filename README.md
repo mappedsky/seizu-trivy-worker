@@ -106,7 +106,8 @@ registries as Trivy does. For Azure Container Registry, the worker gets krane th
 token that Trivy uses.
 
 - A scan can name the platform, as `os/architecture[/variant]`. **An image without it is refused.**
-- An index can list other indexes. Up to 16 are read, 3 deep; an image with more is refused.
+- An index can list other indexes. They are read in order until the platform is found, up to 16 and 3 deep. If it is
+  not found in those, the image is refused.
 - Otherwise it is `TRIVY_DEFAULT_PLATFORM`, or the only platform the image has.
 - Seizu asks for this since plugin `0.4.0`. For an older one, multi-platform images are refused.
 

@@ -1,7 +1,9 @@
 """Signing in to Azure Container Registry, against a stub of it."""
 
+import asyncio
 import io
 import json
+import threading
 import urllib.error
 import urllib.parse
 from types import SimpleNamespace
@@ -96,3 +98,56 @@ async def test_an_identity_azure_does_not_know_is_no_error(azure):
     azure.identity_error = ClientAuthenticationError("unknown client")
     assert await AzureSignIn().credentials(HOST) is None
     assert azure.requests == []
+
+
+@pytest.fixture
+def slow(azure, monkeypatch):
+    """A sign-in that waits to be let go. Has how many began."""
+    state = SimpleNamespace(begun=0, go=threading.Event())
+
+    def sign_in(*_: object) -> tuple[str, str]:
+        state.begun += 1
+        assert state.go.wait(10)
+        return "user", "token"
+
+    monkeypatch.setattr(azure_registry, "_sign_in", sign_in)
+    yield state
+    state.go.set()
+
+
+async def test_a_sign_in_outlives_a_caller_that_is_cancelled_and_is_shared(slow):
+    sign_in = AzureSignIn()
+    first = asyncio.create_task(sign_in.credentials(HOST))
+    await asyncio.sleep(0.05)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    others = [asyncio.create_task(sign_in.credentials(HOST)) for _ in range(3)]
+    await asyncio.sleep(0.05)
+    assert slow.begun == 1
+    slow.go.set()
+    assert await asyncio.gather(*others) == [("user", "token")] * 3
+    assert await sign_in.credentials(HOST) == ("user", "token")
+    assert slow.begun == 1
+
+
+async def test_a_sign_in_that_takes_too_long_is_not_started_again_beside_itself(slow, monkeypatch):
+    monkeypatch.setattr(azure_registry, "_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(azure_registry, "_FAILURE_KEPT_SECONDS", 0.0)
+    sign_in = AzureSignIn()
+    assert [await sign_in.credentials(HOST) for _ in range(3)] == [None] * 3
+    assert slow.begun == 1
+    slow.go.set()
+    # Used once it does end.
+    async with asyncio.timeout(5):
+        while await sign_in.credentials(HOST) is None:
+            await asyncio.sleep(0.01)
+    assert slow.begun == 1
+
+
+async def test_only_a_few_sign_ins_go_on_at_once(slow, monkeypatch):
+    monkeypatch.setattr(azure_registry, "_WAIT_SECONDS", 0.05)
+    sign_in = AzureSignIn()
+    hosts = [f"acme{number}.azurecr.io" for number in range(6)]
+    assert await asyncio.gather(*(sign_in.credentials(host) for host in hosts)) == [None] * 6
+    assert slow.begun == 4

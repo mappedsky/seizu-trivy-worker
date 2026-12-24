@@ -4,7 +4,6 @@ import pytest
 
 from seizu_trivy_worker.images import ImageRefusedError
 from seizu_trivy_worker.platforms import (
-    Index,
     Platform,
     PlatformImage,
     choose,
@@ -32,14 +31,15 @@ def _index(*entries: dict[str, object], **extra: object) -> bytes:
 
 
 def _images(*names: str) -> list[PlatformImage]:
-    index = read_index(_index(*(_entry(name) for name in names)))
-    assert index is not None
-    return index.images
+    listed = read_index(_index(*(_entry(name) for name in names)))
+    assert listed is not None
+    return [image for image in listed if isinstance(image, PlatformImage)]
 
 
-def test_an_index_gives_only_the_images_of_platforms():
+def test_an_index_gives_only_the_images_of_platforms_and_other_indexes():
     index = read_index(
         _index(
+            _entry("linux/riscv64", mediaType=_INDEX),
             _entry("linux/amd64"),
             # A build attestation.
             _entry("unknown/unknown"),
@@ -51,13 +51,13 @@ def test_an_index_gives_only_the_images_of_platforms():
             _entry("linux/--insecure"),
         )
     )
-    assert index == Index([PlatformImage(_digest("linux/amd64"), AMD64)], nested=[_digest("linux/arm64")])
+    assert index == [_digest("linux/riscv64"), PlatformImage(_digest("linux/amd64"), AMD64), _digest("linux/arm64")]
 
 
 @pytest.mark.parametrize("media_type", [None, "application/vnd.docker.distribution.manifest.list.v2+json"])
 def test_docker_lists_and_indexes_without_a_type_are_indexes(media_type):
     content = {"manifests": [_entry("linux/amd64")], **({"mediaType": media_type} if media_type else {})}
-    assert read_index(json.dumps(content).encode()) == Index([PlatformImage(_digest("linux/amd64"), AMD64)], [])
+    assert read_index(json.dumps(content).encode()) == [PlatformImage(_digest("linux/amd64"), AMD64)]
 
 
 def test_the_image_of_one_platform_is_no_index():

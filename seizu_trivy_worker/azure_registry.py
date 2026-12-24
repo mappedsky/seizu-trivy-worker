@@ -16,6 +16,8 @@ import urllib.request
 from azure.core.exceptions import AzureError
 from azure.identity import AzureAuthorityHosts, DefaultAzureCredential
 
+from seizu_trivy_worker.blocking import BlockingCalls
+
 logger = logging.getLogger(__name__)
 
 # The registries Trivy signs in to, and where their identities come from.
@@ -28,6 +30,10 @@ _SCOPE = "https://containerregistry.azure.net/.default"
 _USERNAME = "00000000-0000-0000-0000-000000000000"
 _TIMEOUT_SECONDS = 30.0
 _MAX_ANSWER_BYTES = 10**6
+# For both requests, before a lookup goes on without.
+_WAIT_SECONDS = 45.0
+# Registries signed in to at once.
+_MAX_SIGN_INS = 4
 # A registry's refresh token is good for three hours.
 _KEPT_SECONDS = 3600.0
 # So that one scan does not ask again for each of its images.
@@ -79,11 +85,15 @@ def _sign_in(host: str, authority: str, tenant: str) -> tuple[str, str] | None:
 
 
 class AzureSignIn:
-    """Usernames and passwords for Azure's registries, kept for a while."""
+    """Usernames and passwords for Azure's registries, kept for a while.
+
+    A registry has one sign-in at a time, which goes on if whoever waits for it gives up.
+    """
 
     def __init__(self) -> None:
         self._kept: dict[str, tuple[float, tuple[str, str] | None]] = {}
-        self._locks: dict[str, asyncio.Lock] = {}
+        self._under_way: dict[str, asyncio.Task[None]] = {}
+        self._calls = BlockingCalls(_MAX_SIGN_INS)
 
     async def credentials(self, host: str) -> tuple[str, str] | None:
         """None if the host is not an Azure registry, or this worker has no Azure identity it accepts."""
@@ -92,10 +102,29 @@ class AzureSignIn:
         # Trivy needs the tenant too.
         if authority is None or not tenant:
             return None
-        async with self._locks.setdefault(host, asyncio.Lock()):
-            until, found = self._kept.get(host, (0.0, None))
-            if time.monotonic() >= until:
-                found = await asyncio.to_thread(_sign_in, host, authority, tenant)
-                until = time.monotonic() + (_KEPT_SECONDS if found else _FAILURE_KEPT_SECONDS)
-                self._kept[host] = until, found
-            return found
+        if self._is_due(host):
+            if (sign_in := self._under_way.get(host)) is None:
+                sign_in = asyncio.create_task(self._sign_in(host, authority, tenant))
+                self._under_way[host] = sign_in
+            done, _ = await asyncio.wait([sign_in], timeout=_WAIT_SECONDS)
+            if not done:
+                logger.warning("Signing in to %s with an Azure identity takes too long", host)
+                self._keep(host, None)
+        return self._kept[host][1]
+
+    def _is_due(self, host: str) -> bool:
+        return host not in self._kept or time.monotonic() >= self._kept[host][0]
+
+    def _keep(self, host: str, found: tuple[str, str] | None) -> None:
+        self._kept[host] = time.monotonic() + (_KEPT_SECONDS if found else _FAILURE_KEPT_SECONDS), found
+
+    async def _sign_in(self, host: str, authority: str, tenant: str) -> None:
+        found = None
+        try:
+            # No time limit: the thread would go on after it, and another could start beside it.
+            found = await self._calls.run(None, _sign_in, host, authority, tenant)
+        except Exception:
+            logger.exception("Could not sign in to %s with an Azure identity", host)
+        finally:
+            self._keep(host, found)
+            del self._under_way[host]

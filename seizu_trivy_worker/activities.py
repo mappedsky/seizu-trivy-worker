@@ -55,7 +55,7 @@ from temporalio.exceptions import ApplicationError
 from seizu_trivy_worker import process
 from seizu_trivy_worker.blocking import BlockingCalls
 from seizu_trivy_worker.images import ImageReference, ImageRefusedError, is_digest, parse_image
-from seizu_trivy_worker.platforms import choose, requested_platform
+from seizu_trivy_worker.platforms import requested_platform
 from seizu_trivy_worker.registry import LookupFailedError, Registry
 from seizu_trivy_worker.reports import FileNotSavedError, FileStore, report_name, sbom_name
 from seizu_trivy_worker.settings import Settings, size_bytes
@@ -354,10 +354,9 @@ class TrivyActivities:
             wanted = requested_platform(platform)
             digest = await self._registry.digest(image)
             pinned = replace(image, version=digest)
-            images = await self._registry.platform_images(pinned)
-            if images is None:
+            chosen = await self._registry.platform_image(pinned, wanted, self._settings.default_platform)
+            if chosen is None:
                 return TrivyResolvedImage(image=str(pinned), digest=digest)
-            chosen = choose(images, wanted, self._settings.default_platform)
         except (ImageRefusedError, LookupFailedError) as exc:
             logger.warning("Could not choose what to scan of %.300s: %s", name, exc)
             refused = isinstance(exc, ImageRefusedError)
