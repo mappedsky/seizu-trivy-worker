@@ -19,7 +19,7 @@ docker run \
   -e TRIVY_ALLOWED_REGISTRIES=123456789012.dkr.ecr.us-east-1.amazonaws.com,ghcr.io/acme \
   -e TRIVY_RESULTS_LOCATION=s3://acme-security-reports/trivy \
   -v trivy-cache:/var/cache/trivy \
-  ghcr.io/mappedsky/seizu-trivy-worker:0.77.0.1
+  ghcr.io/mappedsky/seizu-trivy-worker:0.77.0.2
 ```
 
 It makes outbound connections only, to the hosts in [Network access](#network-access).
@@ -43,7 +43,7 @@ It makes outbound connections only, to the hosts in [Network access](#network-ac
 
 | Tag | Published from |
 |---|---|
-| `0.77.0.1`, `latest` | The `v0.77.0.1` release |
+| `0.77.0.2`, `latest` | The `v0.77.0.2` release |
 | `edge` | The latest commit on `main` |
 | `sha-<commit>` | Every commit on `main`, and every release |
 
@@ -54,7 +54,7 @@ whenever a new Trivy is out.
 Images carry a signed provenance attestation:
 
 ```bash
-gh attestation verify oci://ghcr.io/mappedsky/seizu-trivy-worker:0.77.0.1 \
+gh attestation verify oci://ghcr.io/mappedsky/seizu-trivy-worker:0.77.0.2 \
   --repo mappedsky/seizu-trivy-worker
 ```
 
