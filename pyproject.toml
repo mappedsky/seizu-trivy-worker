@@ -2,7 +2,7 @@
 name = "seizu-trivy-worker"
 # The Trivy release, then an optional revision of our own (0.77.0, 0.77.0.1, ...).
 # `__version__` repeats it.
-version = "0.77.0.1"
+version = "0.77.0.2"
 description = "Scans container images with Trivy for Seizu, over Temporal"
 license = "Apache-2.0"
 # The base image's interpreter; keep in step with the Dockerfile.
@@ -10,8 +10,9 @@ requires-python = ">=3.14,<3.15"
 # Installed into the image, hash-checked, from uv.lock.
 # The plugin holds the payloads.
 dependencies = [
+    "azure-identity>=1.27.1",
     "boto3>=1.44.6",
-    "seizu-trivy-worker-plugin==0.2.0",
+    "seizu-trivy-worker-plugin==0.4.0",
     "temporalio>=1.28.0",
 ]
 

@@ -20,8 +20,11 @@ class BlockingCalls:
     def __init__(self, max_outstanding: int) -> None:
         self._free = threading.BoundedSemaphore(max_outstanding)
 
-    async def run[**P, T](self, seconds: float, call: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
-        """The result of ``call``. Raises ``TimeoutError`` after ``seconds``, or at once if too many are outstanding."""
+    async def run[**P, T](self, seconds: float | None, call: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+        """The result of ``call``. Raises ``TimeoutError`` after ``seconds``, or at once if too many are outstanding.
+
+        Without ``seconds`` it waits until the call ends.
+        """
         if not self._free.acquire(blocking=False):
             raise TimeoutError("earlier calls have not ended")
         future: Future[T] = Future()

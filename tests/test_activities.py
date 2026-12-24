@@ -240,6 +240,7 @@ async def test_trivys_own_error_is_reported(harness):
         await harness.scan('echo "INFO noise"; printf "FATAL\\tunable to find the image\\n" >&2; exit 1')
     assert excinfo.value.type == "TrivyScanFailed"
     assert not excinfo.value.non_retryable
+    assert excinfo.value.details == ("scan_failed",)
     assert str(excinfo.value).endswith("Trivy exited 1: unable to find the image")
     assert harness.saved() == []
 
@@ -521,3 +522,23 @@ async def test_a_child_out_of_reach_does_not_outlast_the_limit(tmp_path):
     )
     assert result.timed_out
     assert time.monotonic() - started < 6
+
+
+@pytest.mark.parametrize(
+    ("scan", "reason"),
+    [
+        ({"image": "ghcr.io/other/app:1"}, "registry_not_allowed"),
+        ({"image": "--server=x"}, "invalid_reference"),
+        ({"packages": 'echo "FATAL exceeds maximum allowed size 2GB" >&2; exit 1'}, "image_too_large"),
+        ({"packages": 'echo "FATAL no child with platform 01/none in index" >&2; exit 1'}, "platform_not_available"),
+        ({"packages": 'head -c 1000001 /dev/zero >"$out"', "max_report_size": "1MB"}, "report_too_large"),
+        # As Trivy does at its own time limit.
+        ({"packages": 'sleep 1.2; echo "FATAL context deadline exceeded" >&2; exit 1', "timeout": 1}, "timed_out"),
+        ({"packages": "exec sleep 30", "timeout": 1}, "timed_out"),
+    ],
+)
+async def test_an_error_says_why_as_a_code(harness, monkeypatch, scan, reason):
+    monkeypatch.setattr(activities_module, "_TIMEOUT_GRACE_SECONDS", 1)
+    with pytest.raises(ApplicationError) as excinfo:
+        await harness.scan("", **scan)
+    assert excinfo.value.details == (reason,)

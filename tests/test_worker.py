@@ -131,3 +131,11 @@ async def test_the_bucket_of_sboms_must_have_the_same_owner(monkeypatch, locatio
 async def test_a_bad_sbom_location_stops_startup(monkeypatch):
     with pytest.raises(SystemExit, match="TRIVY_SBOM_LOCATION"):
         await _locations(monkeypatch, TRIVY_SBOM_LOCATION="gs://sboms")
+
+
+def test_the_default_platform_is_checked_at_startup():
+    assert str(Settings.from_env(_REQUIRED).default_platform) == "linux/amd64"
+    arm = Settings.from_env({**_REQUIRED, "TRIVY_DEFAULT_PLATFORM": "linux/arm64/v8"})
+    assert str(arm.default_platform) == "linux/arm64/v8"
+    with pytest.raises(ValueError, match="TRIVY_DEFAULT_PLATFORM"):
+        Settings.from_env({**_REQUIRED, "TRIVY_DEFAULT_PLATFORM": "arm64"})

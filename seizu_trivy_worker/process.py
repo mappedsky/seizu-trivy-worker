@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import pathlib
 import signal
 import time
 from collections.abc import Mapping, Sequence
@@ -30,7 +31,7 @@ class ProcessResult:
     exit_code: int
     timed_out: bool
     duration_seconds: float
-    # The end of its output, stdout and stderr together.
+    # The end of its output: stdout and stderr together, or stderr alone if stdout went to a file.
     output_tail: str
 
 
@@ -89,26 +90,35 @@ async def _terminate(process: asyncio.subprocess.Process) -> None:
 
 
 async def run(
-    argv: Sequence[str], *, env: Mapping[str, str], cwd: str, timeout_seconds: float, label: str
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    cwd: str,
+    timeout_seconds: float,
+    label: str,
+    stdout: pathlib.Path | None = None,
 ) -> ProcessResult:
     """Run ``argv`` until it ends and closes its output.
 
-    Stops it after ``timeout_seconds``, or when canceled.
+    Stops it after ``timeout_seconds``, or when canceled. With ``stdout``, what it prints there
+    goes to that file, whole and not logged.
     """
     started = time.monotonic()
-    process = await asyncio.create_subprocess_exec(
-        *argv,
-        env=dict(env),
-        cwd=cwd,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
-        start_new_session=True,
-    )
-    if process.stdout is None:
+    with stdout.open("wb") if stdout else contextlib.nullcontext() as file:
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            env=dict(env),
+            cwd=cwd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=file or asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE if file else asyncio.subprocess.STDOUT,
+            start_new_session=True,
+        )
+    output = process.stderr if stdout else process.stdout
+    if output is None:
         raise RuntimeError("the subprocess has no output pipe")
     tail = _TailBuffer()
-    drain_task = asyncio.create_task(_drain(process.stdout, tail, label))
+    drain_task = asyncio.create_task(_drain(output, tail, label))
     timed_out = False
     try:
         try:
