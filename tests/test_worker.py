@@ -1,4 +1,6 @@
 import asyncio
+import json
+import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -8,6 +10,34 @@ from seizu_trivy_worker.settings import Settings, size_bytes
 
 _UNREACHABLE = RuntimeError("Failed client connect: dns error")
 _REQUIRED = {"TRIVY_ALLOWED_REGISTRIES": "ghcr.io", "TRIVY_RESULTS_LOCATION": "/reports"}
+
+
+def test_main_emits_single_line_json_for_worker_errors(monkeypatch, capsys):
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(root, "level", root.level)
+    monkeypatch.setenv("LOG_LEVEL", "WARNING")
+
+    async def fail():
+        logger = logging.getLogger("fixture")
+        logger.info("below the configured level")
+        logger.warning("first line\nsecond line")
+        raise RuntimeError("worker failure")
+
+    monkeypatch.setattr(worker, "_run_worker", fail)
+    with pytest.raises(SystemExit) as caught:
+        worker.main()
+
+    assert caught.value.code == 1
+    warning, error = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    assert (warning["name"], warning["levelname"], warning["message"]) == (
+        "fixture",
+        "WARNING",
+        "first line\nsecond line",
+    )
+    assert error["levelname"] == "ERROR"
+    assert "Traceback (most recent call last):\n" in error["exc_info"]
+    assert error["exc_info"].endswith("RuntimeError: worker failure")
 
 
 async def test_connect_retries_until_temporal_answers(monkeypatch):

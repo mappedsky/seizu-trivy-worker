@@ -76,6 +76,8 @@ gh attestation verify oci://ghcr.io/mappedsky/seizu-trivy-worker:0.77.0.2 \
 | `TRIVY_MAX_REPORT_SIZE` | `100MB` | An image with a larger report or SBOM is refused. This worker and cartography read a report into memory, which takes several times its size |
 | `LOG_LEVEL` | `INFO` | The worker's own log level |
 
+The worker writes one JSON log record per line to stderr. Exception tracebacks are part of the same record.
+
 Trivy's other `TRIVY_*` variables have no effect here.
 
 ### Allowed registries
