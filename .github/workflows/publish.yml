@@ -36,16 +36,21 @@ jobs:
       - name: Read the versions
         id: versions
         run: |
-          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml)"
           trivy="$(sed -n 's|^FROM ghcr.io/aquasecurity/trivy:\([0-9.]*\)@.*|\1|p' Dockerfile)"
-          if [[ -z "$version" || -z "$trivy" ]]; then
-            echo "::error::could not read the versions"
+          if [[ ! "$trivy" =~ ^[0-9]+(\.[0-9]+){2}$ ]]; then
+            echo "::error::could not read the pinned Trivy version"
             exit 1
           fi
-          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" != "v${version}" ]]; then
-            echo "::error::tag ${GITHUB_REF_NAME} does not match version ${version} in pyproject.toml"
-            exit 1
+          worker=edge
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            worker="${GITHUB_REF_NAME#v}"
+            if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+(\.[0-9]+){2,3}$ ]] ||
+               [[ "$worker" != "$trivy" && "${worker%.*}" != "$trivy" ]]; then
+              echo "::error::tag must be v${trivy} or v${trivy}.<revision>"
+              exit 1
+            fi
           fi
+          echo "worker=${worker}" >> "$GITHUB_OUTPUT"
           echo "trivy=${trivy}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
@@ -75,6 +80,7 @@ jobs:
           labels: |
             org.opencontainers.image.title=seizu-trivy-worker
             org.opencontainers.image.description=Scans container images with Trivy for Seizu, over Temporal
+            org.opencontainers.image.version=${{ steps.versions.outputs.worker }}
             com.mappedsky.seizu.trivy-version=${{ steps.versions.outputs.trivy }}
 
       - name: Build and publish image
@@ -84,6 +90,7 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: WORKER_VERSION=${{ steps.versions.outputs.worker }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: mode=max

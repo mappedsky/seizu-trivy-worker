@@ -47,9 +47,8 @@ It makes outbound connections only, to the hosts in [Network access](#network-ac
 | `edge` | The latest commit on `main` |
 | `sha-<commit>` | Every commit on `main`, and every release |
 
-A version is the Trivy release in the image, with an optional fourth number for our own
-fixes. It is independent of the plugin's and Seizu's versions: upgrade the worker
-whenever a new Trivy is out.
+The Git tag sets the worker image version. It starts with the Trivy release in the image,
+with an optional fourth number for worker fixes. The plugin and Seizu have their own versions.
 
 Images carry a signed provenance attestation:
 
@@ -260,9 +259,7 @@ make check   # build the image, then run the plugin's workflow and a real scan o
    old. Trivy's releases
    [have been compromised before](https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23),
    so check its advisories first.
-2. Set this repository's version in `pyproject.toml`, and `__version__` in
-   `seizu_trivy_worker/__init__.py`, to the same release. Run `uv lock`.
-3. Run `make check`, merge, and tag `v<version>`.
+2. Run `make check`, merge, and tag `v<version>` using the Trivy release as the version prefix.
 
 Move krane to its latest release at least seven days old at the same time, and check that its
 registry library still falls back to HTTP only for the hosts `require_https` refuses.
