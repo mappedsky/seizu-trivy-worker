@@ -6,6 +6,7 @@ the environment variables.
 """
 
 import asyncio
+import json
 import logging
 import os
 
@@ -13,6 +14,8 @@ from seizu_trivy_worker import __version__, runtime
 from seizu_trivy_worker.activities import TrivyActivities
 from seizu_trivy_worker.reports import open_store
 from seizu_trivy_worker.settings import Settings
+
+logger = logging.getLogger(__name__)
 
 # Trivy locks its cache, so scans sharing one would wait for each other.
 MAX_CONCURRENT_SCANS = 1
@@ -47,11 +50,30 @@ async def _run_worker() -> None:
     )
 
 
+class _JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        event = {
+            "asctime": self.formatTime(record),
+            "levelname": record.levelname,
+            "name": record.name,
+            "message": record.getMessage(),
+        }
+        if record.exc_info:
+            event["exc_info"] = self.formatException(record.exc_info)
+        if record.stack_info:
+            event["stack_info"] = self.formatStack(record.stack_info)
+        return json.dumps(event)
+
+
 def main() -> None:
-    logging.basicConfig(
-        level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s %(message)s"
-    )
-    asyncio.run(_run_worker())
+    handler = logging.StreamHandler()
+    handler.setFormatter(_JsonFormatter())
+    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), handlers=[handler])
+    try:
+        asyncio.run(_run_worker())
+    except Exception:
+        logger.exception("Trivy worker stopped unexpectedly")
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":
