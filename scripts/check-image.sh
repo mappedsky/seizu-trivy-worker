@@ -21,9 +21,17 @@ trap cleanup EXIT
 echo "== runs as a non-root user"
 test "$(docker run --rm --network none "$image" id -u)" = 10001
 
-echo "== has the Trivy its version names"
-version="$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\).*"$/\1/p' "${root}/pyproject.toml")"
-docker run --rm --network none "$image" trivy --version | grep -qx "Version: ${version}"
+echo "== has the pinned Trivy version"
+expected="$(sed -n 's|^FROM ghcr.io/aquasecurity/trivy:\([0-9.]*\)@.*|\1|p' "${root}/Dockerfile")"
+if [[ ! "$expected" =~ ^[0-9]+(\.[0-9]+){2}$ ]]; then
+  echo "could not read the pinned Trivy version from Dockerfile" >&2
+  exit 1
+fi
+actual="$(docker run --rm --network none "$image" trivy --version | sed -n 's/^Version: //p')"
+if [[ "$actual" != "$expected" ]]; then
+  echo "expected Trivy ${expected} in ${image}, found ${actual}" >&2
+  exit 1
+fi
 
 docker run --rm --network none "$image" krane version >/dev/null
 

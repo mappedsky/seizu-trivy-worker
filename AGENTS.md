@@ -65,8 +65,8 @@ installs.
   so it never holds text from Trivy or a registry.
 - **Payload fields** are added in the plugin, with defaults. A field this worker must
   not ignore needs a new activity name there.
-- **The version starts with Trivy's.** `tests/test_image.py` and `make check` check it.
-  Our own fixes add a fourth number. The plugin's version is unrelated.
+- **The Git release tag starts with Trivy's version.** The publish workflow checks it against the pinned image.
+  Worker fixes use an optional fourth number. The plugin has its own version.
 - **`process.py`, `blocking.py` and `runtime.py` stay free of Trivy,** so that they can move to a
   library shared with seizu-cartography-worker.
 - **Never a shell.**

@@ -35,6 +35,9 @@ RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv-build \
         --requirement /tmp/requirements.txt
 
 COPY --chmod=0644 seizu_trivy_worker/*.py /opt/seizu/seizu_trivy_worker/
+ARG WORKER_VERSION=dev
+RUN printf '%s\n' "$WORKER_VERSION" > /opt/seizu/seizu_trivy_worker/_version
+LABEL org.opencontainers.image.version="$WORKER_VERSION"
 ENV PYTHONPATH=/opt/seizu \
     PYTHONDONTWRITEBYTECODE=1 \
     HOME=/home/trivy \
